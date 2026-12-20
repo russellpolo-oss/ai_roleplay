@@ -135,6 +135,10 @@ def rebuild():
     if not database.is_test_mode():
         raise RuntimeError("rebuild() requires test mode (set_test_mode(True))")
     _create_database_if_missing()
+    # Cached connections hold open transactions; an idle snapshot blocks
+    # DROP TABLE with 'Waiting for table metadata lock'. Close both first.
+    database.close_shared_connection()
+    database.close_txn_connection()
     _drop_all_tables()
     _recreate_from_live_schema()
     _seed()

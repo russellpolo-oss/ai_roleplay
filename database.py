@@ -139,6 +139,22 @@ def close_shared_connection():
         _shared_conn = None
 
 
+def close_txn_connection():
+    """Close the cached write-transaction connection.
+
+    Must be called before DDL (DROP/ALTER TABLE) on a database that still has
+    an open transaction: an idle connection holding a snapshot blocks DDL with
+    'Waiting for table metadata lock'.
+    """
+    global _txn_conn
+    if _txn_conn is not None:
+        try:
+            _txn_conn.close()
+        except MySQLError:
+            pass
+        _txn_conn = None
+
+
 # A cached connection for write transactions. Opening a fresh connection per
 # transaction() call means a full TCP + auth handshake against the remote
 # server every time — with dozens of tool calls that dominates runtime. This

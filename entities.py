@@ -264,8 +264,7 @@ def instance_has_flag(conn, inventory_id, object_id, flag):
     query = (
         "SELECT oi.properties_override FROM inventory_contents ic "
         "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
-        "WHERE ic.inventory_id = %s AND oi.object_id = %s AND ic.quantity > 0 "
-        "LIMIT 1"
+        "WHERE ic.inventory_id = %s AND oi.object_id = %s AND ic.quantity > 0"
     )
     if conn is not None:
         rows = _fetch(conn, query, (inventory_id, object_id))

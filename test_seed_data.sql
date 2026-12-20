@@ -21,20 +21,20 @@
 
 START TRANSACTION;
 
--- 0. Clear the tables this dataset owns (child tables first). The live db may
---    hold extra rows (from earlier gameplay) that reference the ids this file
---    re-creates, so clear dependents before parents.
-DELETE FROM inventory_contents WHERE inventory_id IN (1, 2, 3, 4);
-DELETE FROM object_instances WHERE object_id IN (1, 2, 3, 4, 5);
-DELETE FROM object_instances WHERE instance_id IN (1, 2, 3, 4, 5, 6);
-DELETE FROM merchant_prices WHERE character_id IN (1, 2, 3);
-DELETE FROM character_notes WHERE character_id IN (1, 2, 3);
-DELETE FROM characters WHERE character_id IN (1, 2, 3);
-DELETE FROM objects WHERE object_id IN (1, 2, 3, 4, 5);
-DELETE FROM locations WHERE inventory_id IN (1, 2, 3, 4);
-DELETE FROM location_exits WHERE source_location_id = 1 OR destination_location_id = 1;
-DELETE FROM locations WHERE location_id = 1;
-DELETE FROM inventories WHERE inventory_id IN (1, 2, 3, 4);
+-- 0. Clear everything the seed owns. Wipe whole tables rather than id lists so
+--    leftover live rows from earlier gameplay (extra characters, locations,
+--    instances pointing at seeded rows) cannot break the FK ordering below.
+SET FOREIGN_KEY_CHECKS = 0;
+DELETE FROM inventory_contents;
+DELETE FROM object_instances;
+DELETE FROM merchant_prices;
+DELETE FROM character_notes;
+DELETE FROM characters;
+DELETE FROM objects;
+DELETE FROM location_exits;
+DELETE FROM locations;
+DELETE FROM inventories;
+SET FOREIGN_KEY_CHECKS = 1;
 
 -- 1. Location. Live schema has locations.inventory_id NOT NULL, so the
 --    inventory row is inserted first.
@@ -92,7 +92,7 @@ INSERT INTO inventory_contents (inventory_id, instance_id, quantity) VALUES
   (3, 2, 100),  -- Knight: 100 GP
   (3, 4, 1),    -- Knight: 1 Sword
   (3, 5, 1),    -- Knight: 1 Plate Armor
-  (1, 6, 10);   -- Tavern Inventory: 10 beer master-glasses (merchant stock)
+  (4, 6, 1);    -- Barmaid: 1 beer master-copy (generate_on_sale; never consumed)
 
 -- 6. Merchant prices: the Barmaid sells beer at 1 GP.
 INSERT INTO merchant_prices (character_id, object_id, price) VALUES

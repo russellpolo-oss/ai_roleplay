@@ -314,6 +314,30 @@ class _RollbackOuter(Exception):
     pass
 
 
+def _rollback_outer(op):
+    """Run op() inside database.transaction and always roll it back.
+
+    A plain Python exception raised inside the transaction callback would
+    propagate WITHOUT triggering database.transaction's MySQLError rollback
+    path, silently COMMITTING the changes. Raising a MySQLError subclass
+    guarantees the rollback; database.transaction re-raises it wrapped as
+    database.DatabaseError, which is also caught here.
+    """
+    from mysql.connector import Error as MySQLError
+
+    box = {}
+
+    def _op(conn):
+        box["result"] = op(conn)
+        raise MySQLError("forced outer rollback", errno=-1)
+
+    try:
+        database.transaction(_op)
+    except (MySQLError, database.DatabaseError):
+        pass
+    return box.get("result")
+
+
 def _beer_txns(buyer):
     """Call sell_beer_to in an isolated nested-transaction session.
 
@@ -322,17 +346,7 @@ def _beer_txns(buyer):
     state, each call is wrapped in an outer transaction that is always rolled
     back; the inner result is captured via a mutable cell.
     """
-    box = {}
-    def _op(conn):
-        box["result"] = game_tools.sell_beer_to(buyer)
-        raise _RollbackOuter()
-    try:
-        database.transaction(_op)
-    except database.DatabaseError:
-        pass
-    except _RollbackOuter:
-        pass
-    return box.get("result")
+    return _rollback_outer(lambda conn: game_tools.sell_beer_to(buyer))
 
 
 def check_transfer_and_beer():
@@ -345,13 +359,20 @@ def check_transfer_and_beer():
     problems = []
 
     # --- Beer sale safety -------------------------------------------------
+    # The Barmaid's flagged beer copy is permanent (generate_on_sale), so a
+    # Thorin purchase always SUCCEEDS: 1 GP moves Thorin -> Barmaid and a
+    # fresh beer instance appears in Thorin's inventory. The outer-rollback
+    # wrapper must revert that delta EXACTLY — after == before proves the
+    # transaction is atomic in the success direction too.
     before = _snapshot_state()
-    result = _beer_txns("Thorin")  # always rolled back
+    result = _beer_txns("Thorin")
     after = _snapshot_state()
-    if after != before:
-        problems.append("failed beer sale was NOT rolled back")
-    if not (isinstance(result, dict) and "success" in result):
-        problems.append(f"sell_beer_to returned no result: {result}")
+    if not (isinstance(result, dict) and result.get("success")):
+        problems.append(f"beer sale to Thorin unexpectedly failed: {result}")
+    elif after != before:
+        problems.append(
+            f"successful beer sale was not atomically rolled back: "
+            f"{ {k: v for k, v in after.items() if before.get(k) != v} }")
 
     # --- transfer_item rejection paths are read-only --------------------------
     before = _snapshot_state()

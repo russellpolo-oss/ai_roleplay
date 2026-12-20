@@ -71,9 +71,6 @@ CREATE TABLE inventory_contents (
   instance_id bigint(20) unsigned NOT NULL,
   quantity int(10) unsigned NOT NULL DEFAULT 1,
   PRIMARY KEY (inventory_id, instance_id),
-  UNIQUE KEY uq_instance_location (instance_id),
-  CONSTRAINT fk_content_instance FOREIGN KEY (instance_id) REFERENCES object_instances (instance_id),
-  CONSTRAINT fk_content_inventory FOREIGN KEY (inventory_id) REFERENCES inventories (inventory_id),
   CONSTRAINT chk_quantity CHECK (quantity > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

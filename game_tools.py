@@ -295,7 +295,7 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
             conn, source["inventory_id"], obj["object_id"], "generate_on_sale")
 
         source_qty = entities.get_quantity(source["inventory_id"], obj["object_id"], conn=conn)
-        if source_qty < 1:
+        if source_qty < 1 and not generates_on_sale:
             return {"success": False, "error": f"{source['name']} does not have '{object_name}'."}
 
         # generate_on_sale copies (the Barmaid's flagged beer instance) are
@@ -339,8 +339,7 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
                 "generated": True,
                 "message": (
                     f"{destination['name']} bought {generated} x {obj['name']} from "
-                    f"{source['name']} for {price} GP. A fresh instance was generated; "
-                    f"{source['name']}'s master stock was decremented."
+                    f"{source['name']} for {price} GP. A fresh instance was generated."
                 ),
             }
 
@@ -439,11 +438,11 @@ def _currency_instance(cursor, object_id):
 def _generate_generated_item(cursor, seller_inventory_id, buyer_inventory_id, object_id):
     """Handle a transfer of a generate_on_sale item (e.g. the Barmaid's beer).
 
-    The seller's flagged instance is NEVER moved: instead a brand-new instance
-    with NO properties_override is created in the buyer's inventory (so giving
-    it away later behaves like an ordinary transfer), the seller's stock is
-    decremented, and payment (1 GP of currency) moves to the seller. Caller
-    must already have validated source stock, price, and buyer funds.
+    The seller's flagged instance is NEVER moved, consumed, or deleted: it is a
+    permanent master copy. Each sale instead generates a brand-new instance with
+    NO properties_override in the buyer's inventory (so giving it away later
+    behaves like an ordinary transfer), and payment (1 GP of currency) moves to
+    the seller. Caller must already have validated price and buyer funds.
     """
     buyer_currency_id = entities.resolve_currency_instance_id(None)
 
@@ -457,29 +456,8 @@ def _generate_generated_item(cursor, seller_inventory_id, buyer_inventory_id, ob
     cursor.execute(
         "INSERT INTO inventory_contents (inventory_id, instance_id, quantity) "
         "VALUES (%s, %s, 1)",
-        (buyer_inventory_id, new_instance, 1),
+        (buyer_inventory_id, new_instance),
     )
-
-    # --- Decrement the seller's stock of the master copy (source_qty >= 1) ----
-    rows = database.execute_and_fetch_all(
-        cursor,
-        "SELECT ic.instance_id, ic.quantity FROM inventory_contents ic "
-        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
-        "WHERE ic.inventory_id = %s AND oi.object_id = %s FOR UPDATE",
-        (seller_inventory_id, object_id),
-    )
-    seller_instance_id, seller_qty = rows[0]
-    if seller_qty <= 1:
-        cursor.execute(
-            "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s",
-            (seller_inventory_id, seller_instance_id),
-        )
-    else:
-        cursor.execute(
-            "UPDATE inventory_contents SET quantity = %s "
-            "WHERE inventory_id = %s AND instance_id = %s",
-            (seller_qty - 1, seller_inventory_id, seller_instance_id),
-        )
 
     # --- Move payment ------------------------------------------------------
     cur_inst = _currency_instance(cursor, buyer_currency_id)
@@ -591,13 +569,12 @@ def _decrement_quantity(cursor, inventory_id, instance_id):
 def sell_beer_to(buyer_name):
     """Internal helper: the Barmaid sells a Glass of Beer.
 
-    Beer is a generate_on_sale commodity: the Barmaid holds a master copy of the
-    beer definition, and every purchase CREATES A NEW instance in the buyer's
-    inventory while her master stock is decremented and payment moves to her per
-    merchant_prices. The purchase itself is just a transfer_item call — the
-    generate_on_sale property on the object definition drives the generation
-    behavior. If the buyer cannot afford it or the Barmaid has no stock, nothing
-    changes.
+    Beer is a generate_on_sale commodity: the Barmaid holds ONE permanent,
+    flagged master copy that is never consumed — every purchase CREATES A NEW,
+    unflagged instance in the buyer's inventory and moves payment to the Barmaid
+    per merchant_prices. The purchase itself is just a transfer_item call — the
+    generate_on_sale flag on the Barmaid's INSTANCE drives the generation
+    behavior. If the buyer cannot afford it, nothing changes.
     """
     seller_resolved = entities.resolve_character("Barmaid")
     if not seller_resolved["success"]:
