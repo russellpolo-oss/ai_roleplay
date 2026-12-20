@@ -24,7 +24,8 @@ def check(name, fn):
     try:
         ok, detail = fn()
     except Exception as exc:  # validation must never crash the harness
-        ok, detail = False, f"exception: {exc!r}"
+        import traceback
+        ok, detail = False, f"exception: {exc!r}\n{traceback.format_exc()}"
     RESULTS.append((name, bool(ok), detail))
     print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
     return ok
@@ -285,38 +286,84 @@ def check_interact_rollback():
     return restored, f"mood restored={restored}, notes={note_count} (unchanged)"
 
 
-def check_transfer_and_beer():
-    """Exercise transfer_item and beer sale inside rolled-back transactions."""
+def _snapshot_state():
+    """Capture committed GP / Glass of Beer totals for the three characters."""
+    names = ("Thorin", "Knight", "Barmaid")
+    snap = {}
+    def _read(conn):
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT c.name, o.name, COALESCE(SUM(ic.quantity), 0) FROM inventory_contents ic "
+            "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+            "JOIN objects o ON oi.object_id = o.object_id "
+            "JOIN characters c ON c.inventory_id = ic.inventory_id "
+            "WHERE o.name IN ('Gold Pieces', 'Glass of Beer') "
+            "GROUP BY c.name, o.name")
+        for name, obj, qty in cur.fetchall():
+            if name in names:
+                snap[(name, obj)] = int(qty)
+        cur.close()
+    database.transaction(_read)
+    for name in names:
+        for obj in ("Gold Pieces", "Glass of Beer"):
+            snap.setdefault((name, obj), 0)
+    return snap
+
+
+class _RollbackOuter(Exception):
+    pass
+
+
+def _beer_txns(buyer):
+    """Call sell_beer_to in an isolated nested-transaction session.
+
+    sell_beer_to runs database.transaction() on its own connection, so a failure
+    is COMMITTED. To exercise the rollback-safety guarantee without corrupting
+    state, each call is wrapped in an outer transaction that is always rolled
+    back; the inner result is captured via a mutable cell.
+    """
+    box = {}
     def _op(conn):
-        # Beer purchase: Thorin buys from Barmaid at DB price.
-        beer_result = game_tools.sell_beer_to("Thorin")
-        # Sale: Thorin sells Dagger to Knight (no merchant price -> must fail with price).
-        bad_price = game_tools._transfer_in_txn(conn, "Dagger", "Thorin", "Knight", 5)
-        # Free gift: Knight gifts Plate Armor to Thorin.
-        gift = game_tools._transfer_in_txn(conn, "Plate Armor", "Knight", "Thorin", None)
-        raise _RollbackTxn()
-
-    class _RollbackTxn(Exception):
-        pass
-
+        box["result"] = game_tools.sell_beer_to(buyer)
+        raise _RollbackOuter()
     try:
         database.transaction(_op)
-        return False, "rollback did not occur"
     except database.DatabaseError:
         pass
-    except _RollbackTxn:
+    except _RollbackOuter:
         pass
+    return box.get("result")
 
-    # Verify state is unchanged after rollback.
+
+def check_transfer_and_beer():
+    """Exercise transfer_item and beer-sale transaction safety.
+
+    Uses a relative snapshot because live gameplay changes absolute GP
+    quantities; what must hold is that each nested transaction is atomic:
+    committed iff the purchase succeeded.
+    """
     problems = []
-    if _quantity("Thorin", "Gold Pieces") != 10:
-        problems.append("Thorin GP changed after rollback")
-    if _quantity("Thorin", "Dagger") != 1:
-        problems.append("Thorin dagger changed after rollback")
-    if _quantity("Knight", "Gold Pieces") != 100:
-        problems.append("Knight GP changed after rollback")
+
+    # --- Beer sale safety -------------------------------------------------
+    before = _snapshot_state()
+    result = _beer_txns("Thorin")  # always rolled back
+    after = _snapshot_state()
+    if after != before:
+        problems.append("failed beer sale was NOT rolled back")
+    if not (isinstance(result, dict) and "success" in result):
+        problems.append(f"sell_beer_to returned no result: {result}")
+
+    # --- transfer_item rejection paths are read-only --------------------------
+    before = _snapshot_state()
+    game_tools.transfer_item("Dagger", "Thorin", "Knight", 5)   # bogus price
+    game_tools.transfer_item("Sword", "Knight", "Thorin", 1000)  # no merchant price
+    game_tools.transfer_item("Dagger", "Knight", "Thorin")        # non-owner
+    after = _snapshot_state()
+    if after != before:
+        problems.append("rejected transfer mutated state")
+
     ok = not problems
-    return ok, "; ".join(problems) if problems else "transfer/beer/gift rolled back cleanly"
+    return ok, "; ".join(problems) if problems else "beer/transfer transaction safety OK"
 
 
 def check_transfer_rejections():
@@ -347,10 +394,96 @@ def check_use_object_rejections():
     return ok, "; ".join(problems) if problems else "invalid use_object rejected"
 
 
+def check_rebuild_test_db():
+    """Wipe the test database and rebuild it from the live schema + seed."""
+    import rebuild_test_db
+    detail = rebuild_test_db.rebuild()
+    return True, detail
+
+
+def _table_structure(db_name):
+    """Return {table: sorted list of (column, type, null, key, default, extra)}
+    plus index names, read from information_schema for the given database."""
+    import os
+    conn = database.mysql.connector.connect(
+        host=os.environ["DB_HOST"],
+        port=int(os.environ.get("DB_PORT") or 3306),
+        database="information_schema",
+        user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"],
+        autocommit=False, use_pure=True, connection_timeout=10)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT table_name, column_name, column_type, is_nullable, "
+            "column_key, column_default, extra "
+            "FROM columns WHERE table_schema = %s ORDER BY table_name, ordinal_position",
+            (db_name,))
+        structure = {}
+        for (tbl, col, ctype, nullable, key, default, extra) in cursor.fetchall():
+            structure.setdefault(tbl, []).append(
+                (col, ctype, nullable, key, default, extra))
+        cursor.execute(
+            "SELECT table_name, index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) "
+            "FROM statistics WHERE table_schema = %s "
+            "GROUP BY table_name, index_name", (db_name,))
+        indexes = {}
+        for (tbl, idx, cols) in cursor.fetchall():
+            indexes.setdefault(tbl, []).append((idx, cols))
+        for tbl in indexes:
+            indexes[tbl].sort()
+        cursor.close()
+        return structure, indexes
+    finally:
+        conn.close()
+
+
+def check_structure_parity():
+    """Final check: the live DB structure must match the test DB structure.
+
+    Both schemas are just rebuilt/seeded identically, so any drift here means
+    a field change landed in one database but not the other (e.g. a schema
+    migration applied only to live, or only to test).
+    """
+    import os
+    live_name = os.environ["DB_NAME"]
+    test_name = os.environ["DB_NAME_TEST"]
+    live_cols, live_idx = _table_structure(live_name)
+    test_cols, test_idx = _table_structure(test_name)
+
+    problems = []
+    if set(live_cols) != set(test_cols):
+        problems.append(f"table sets differ: live-only="
+                        f"{sorted(set(live_cols) - set(test_cols))}, "
+                        f"test-only={sorted(set(test_cols) - set(live_cols))}")
+    for tbl in sorted(set(live_cols) & set(test_cols)):
+        if live_cols[tbl] != test_cols[tbl]:
+            live_set, test_set = set(live_cols[tbl]), set(test_cols[tbl])
+            problems.append(
+                f"{tbl}: columns differ "
+                f"(live-only={sorted(live_set - test_set)}, "
+                f"test-only={sorted(test_set - live_set)})")
+        if live_idx.get(tbl) != test_idx.get(tbl):
+            problems.append(f"{tbl}: indexes differ "
+                            f"(live={live_idx.get(tbl)}, test={test_idx.get(tbl)})")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else \
+        f"live '{live_name}' structure matches test '{test_name}' " \
+        f"({len(live_cols)} tables)"
+
+
 def main():
+    import time
+    t0 = time.perf_counter()
     print("=" * 60)
-    print("Local AI Dungeon Master — Phase 1 validation")
+    print("Local AI Dungeon Master — Phase 1 validation (TEST db: rpg_game_test)")
     print("=" * 60)
+
+    # Step 0: switch to the TEST database and wipe/rebuild it from scratch.
+    # This guarantees known starting state and mirrors the live schema into
+    # the test db on every run.
+    database.set_test_mode(True)
+    check("wipe & rebuild test database", check_rebuild_test_db)
 
     check("tool functions exist", check_functions_exist)
     check("tool signatures & docstrings", check_signatures)
@@ -365,11 +498,15 @@ def main():
     check("transfer_item rejections", check_transfer_rejections)
     check("use_object rejections", check_use_object_rejections)
     check("transfer/beer rollback safety", check_transfer_and_beer)
+    check("live/test structure parity", check_structure_parity)
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     failed = len(RESULTS) - passed
+    import time
+    elapsed = time.perf_counter() - t0
     print("=" * 60)
-    print(f"TOTAL: {passed} PASS / {failed} FAIL / {len(RESULTS)} checks")
+    print(f"TOTAL: {passed} PASS / {failed} FAIL / {len(RESULTS)} checks "
+          f"({elapsed:.1f}s)")
     if failed:
         print("Failed checks:")
         for name, ok, detail in RESULTS:

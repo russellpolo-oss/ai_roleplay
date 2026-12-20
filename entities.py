@@ -220,6 +220,71 @@ def _obj_row(row):
     }
 
 
+# Comma-separated object-property flags understood by the game logic.
+PROPERTY_FLAGS = ("generate_on_sale", "non-transferable")
+
+
+def parse_property_flags(properties):
+    """Parse an object's properties blob into a set of property flags.
+
+    The properties column holds either a JSON object, a comma-separated string
+    like "generate_on_sale,non-transferable", or a JSON array string. Returns a
+    lowercase set of the tokens found.
+    """
+    if properties is None:
+        return set()
+    if isinstance(properties, dict):
+        raw = properties.get("flags", "")
+        if isinstance(raw, (list, tuple)):
+            return {str(tok).strip().lower() for tok in raw if str(tok).strip()}
+        if not isinstance(raw, str):
+            return set()
+        properties = raw
+    if not isinstance(properties, str):
+        return set()
+    text = properties.strip()
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return {str(tok).strip().lower() for tok in parsed if str(tok).strip()}
+        except ValueError:
+            pass
+    return {tok.strip().lower() for tok in text.strip("[]").split(",") if tok.strip()}
+
+
+def instance_has_flag(conn, inventory_id, object_id, flag):
+    """True if a physical instance of `object_id` held by `inventory_id`
+    carries `flag` in object_instances.properties_override.
+
+    The flag lives on the INSTANCE, not on the object definition: e.g. the
+    Barmaid's master beer copy is marked "generate_on_sale,non-transferable"
+    while purchased beer instances carry no properties at all.
+    """
+    query = (
+        "SELECT oi.properties_override FROM inventory_contents ic "
+        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+        "WHERE ic.inventory_id = %s AND oi.object_id = %s AND ic.quantity > 0 "
+        "LIMIT 1"
+    )
+    if conn is not None:
+        rows = _fetch(conn, query, (inventory_id, object_id))
+        row = rows[0] if rows else None
+    else:
+        row = database.fetch_one(query, (inventory_id, object_id))
+    if row is None:
+        return False
+    override = row[0]
+    if isinstance(override, str) and override.strip():
+        try:
+            parsed = json.loads(override)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            override = parsed
+    return flag in parse_property_flags(override)
+
+
 def _parse_json(raw):
     if raw is None:
         return {}
@@ -257,8 +322,12 @@ def resolve_inventory(name, conn=None):
 def resolve_currency_instance_id(character_id, conn=None):
     """Resolve the Gold Pieces object definition id (for currency handling)."""
     query = "SELECT object_id FROM objects WHERE category = %s AND name = %s"
-    row = database.fetch_one(query, (CURRENCY_CATEGORY, CURRENCY_NAME)) if conn is None else _fetch(
-        conn, query, (CURRENCY_CATEGORY, CURRENCY_NAME))
+    params = (CURRENCY_CATEGORY, CURRENCY_NAME)
+    if conn is None:
+        row = database.fetch_one(query, params)
+    else:
+        rows = _fetch(conn, query, params)
+        row = rows[0] if rows else None
     return row[0] if row else None
 
 
@@ -352,12 +421,13 @@ def character_notes(character_id, limit=10, conn=None):
 
 
 def merchant_price(character_id, object_id, conn=None):
-    row = database.fetch_one(
-        "SELECT price FROM merchant_prices WHERE character_id = %s AND object_id = %s",
-        (character_id, object_id),
-    ) if conn is None else _fetch(
-        conn, "SELECT price FROM merchant_prices WHERE character_id = %s AND object_id = %s",
-        (character_id, object_id))
+    query = "SELECT price FROM merchant_prices WHERE character_id = %s AND object_id = %s"
+    params = (character_id, object_id)
+    if conn is None:
+        row = database.fetch_one(query, params)
+    else:
+        rows = _fetch(conn, query, params)
+        row = rows[0] if rows else None
     return row[0] if row else None
 
 

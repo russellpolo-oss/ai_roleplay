@@ -58,9 +58,14 @@ consumables). target is a character name or "self". The tool calculates all \
 damage/healing; do not state numbers the tool did not return. Unsupported uses \
 return an explanation — relay it in-fiction.
 - transfer_item(object, source, destination, price) — moves an item between \
-characters' inventories. Use for gifts, theft, and sales. "price" (optional, \
-integer) is ONLY for a sale and must equal the seller's merchant price or the \
-call fails. The tool validates funds and rolls back on any failure.
+characters' inventories. Use for gifts, theft, and sales. OMIT "price" for a \
+free transfer or gift. For a sale, "price" (integer) must equal the seller's \
+merchant price or the call fails. SPECIAL: beer in the Barmaid's hands is a \
+flagged instance — passing \
+transfer_item("Glass of Beer", "Barmaid", "<buyer>", 1) GENERATES a fresh beer \
+in the buyer's inventory, decrements the Barmaid's stock, and pays her. The \
+tool validates funds and rolls back on any failure. Beer the player receives is \
+an ordinary item they may keep or give away.
 
 ## Style
 - Narrate vividly but concisely. Speak NPC dialogue in their voice (the Barmaid \

@@ -60,15 +60,22 @@ TOOL_DEFINITIONS = [
                 "properties": {
                     "npc_identifier": {
                         "type": "string",
-                        "description": "Name of the NPC to interact with.",
+                        "description": "Name of the NPC to interact with (max 100 chars).",
+                        "maxLength": 100,
                     },
                     "action": {
                         "type": "string",
-                        "description": "Description of the social action taken with the NPC.",
+                        "description": (
+                            "Short description of the social action taken with the NPC. "
+                            "MUST be at most 150 characters total. Keep it to one brief "
+                            "clause, e.g. 'flirt lightly and buy a drink'."
+                        ),
+                        "maxLength": 150,
                     },
                     "new_mood": {
                         "type": "string",
                         "description": "The NPC's new mood after this interaction (max 150 chars).",
+                        "maxLength": 150,
                     },
                     "new_mood_intensity": {
                         "type": "integer",

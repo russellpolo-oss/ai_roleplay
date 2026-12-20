@@ -5,6 +5,7 @@ Each returns a structured dict: {'success': bool, ...data or 'error': str}.
 Raw SQL errors never escape; everything is translated to friendly messages.
 """
 
+import database
 import entities
 from mechanics import use_object_on_target
 
@@ -189,7 +190,10 @@ def interact(npc_identifier, action, new_mood, new_mood_intensity):
     def _update(conn):
         cursor = conn.cursor()
         try:
-            cursor.execute(
+            # Consume the locking read immediately (connector raises
+            # "Unread result found" if a SELECT result is left buffered).
+            database.execute_and_fetch_all(
+                cursor,
                 "SELECT character_id FROM characters WHERE character_id = %s FOR UPDATE",
                 (npc["character_id"],),
             )
@@ -272,19 +276,73 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
     if source["character_id"] == destination["character_id"]:
         return {"success": False, "error": "Source and destination are the same character."}
 
-    buyer_currency_id = entities.resolve_currency_instance_id(None, conn=conn)
+    buyer_currency_id = entities.resolve_currency_instance_id(None)
 
     cursor = conn.cursor()
     try:
         # Lock both inventory rows to serialize concurrent transfers.
-        cursor.execute(
+        database.execute_and_fetch_all(
+            cursor,
             "SELECT inventory_id FROM inventories WHERE inventory_id IN (%s, %s) FOR UPDATE",
             (source["inventory_id"], destination["inventory_id"]),
         )
 
+        # generate_on_sale is an INSTANCE property on the seller's copy of the
+        # item (object_instances.properties_override). A flagged copy is never
+        # moved: each purchase generates a fresh, unflagged instance for the
+        # buyer, so gifting the purchased item later is an ordinary move.
+        generates_on_sale = entities.instance_has_flag(
+            conn, source["inventory_id"], obj["object_id"], "generate_on_sale")
+
         source_qty = entities.get_quantity(source["inventory_id"], obj["object_id"], conn=conn)
         if source_qty < 1:
             return {"success": False, "error": f"{source['name']} does not have '{object_name}'."}
+
+        # generate_on_sale copies (the Barmaid's flagged beer instance) are
+        # NEVER moved: each purchase generates a fresh instance for the buyer.
+        if generates_on_sale:
+            expected = entities.merchant_price(source["character_id"], obj["object_id"], conn=conn)
+            if expected is None:
+                return {
+                    "success": False,
+                    "error": f"{source['name']} does not sell '{object_name}'; a price cannot be charged.",
+                }
+            if price is None:
+                price = expected
+            if price != expected:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Price mismatch: {source['name']} sells '{object_name}' for "
+                        f"{expected} GP, not {price} GP."
+                    ),
+                }
+            buyer_qty = entities.get_quantity(
+                destination["inventory_id"], buyer_currency_id, conn=conn)
+            if buyer_qty < price:
+                return {
+                    "success": False,
+                    "error": (
+                        f"{destination['name']} cannot afford '{object_name}': "
+                        f"has {buyer_qty} GP, price is {price} GP."
+                    ),
+                }
+            generated = _generate_generated_item(
+                cursor, source["inventory_id"], destination["inventory_id"], obj["object_id"])
+            return {
+                "success": True,
+                "object": obj["name"],
+                "from": source["name"],
+                "to": destination["name"],
+                "quantity_moved": generated,
+                "payment_gp": price,
+                "generated": True,
+                "message": (
+                    f"{destination['name']} bought {generated} x {obj['name']} from "
+                    f"{source['name']} for {price} GP. A fresh instance was generated; "
+                    f"{source['name']}'s master stock was decremented."
+                ),
+            }
 
         # Validate sale price against merchant_prices when a price is given.
         if price is not None:
@@ -314,12 +372,12 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
                 }
 
         # --- Move the physical instance ---
-        cursor.execute(
+        rows = database.execute_and_fetch_all(
+            cursor,
             "SELECT instance_id FROM object_instances WHERE object_id = %s LIMIT 1",
             (obj["object_id"],),
         )
-        row = cursor.fetchone()
-        instance_id = row[0] if row else None
+        instance_id = rows[0][0] if rows else None
         if instance_id is None:
             cursor.execute(
                 "INSERT INTO object_instances (object_id, condition_value, visibility) "
@@ -370,12 +428,112 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
 
 def _currency_instance(cursor, object_id):
     """Get the instance row id for the currency object definition."""
-    cursor.execute(
+    rows = database.execute_and_fetch_all(
+        cursor,
         "SELECT instance_id FROM object_instances WHERE object_id = %s LIMIT 1",
         (object_id,),
     )
-    row = cursor.fetchone()
-    return row[0] if row else None
+    return rows[0][0] if rows else None
+
+
+def _generate_generated_item(cursor, seller_inventory_id, buyer_inventory_id, object_id):
+    """Handle a transfer of a generate_on_sale item (e.g. the Barmaid's beer).
+
+    The seller's flagged instance is NEVER moved: instead a brand-new instance
+    with NO properties_override is created in the buyer's inventory (so giving
+    it away later behaves like an ordinary transfer), the seller's stock is
+    decremented, and payment (1 GP of currency) moves to the seller. Caller
+    must already have validated source stock, price, and buyer funds.
+    """
+    buyer_currency_id = entities.resolve_currency_instance_id(None)
+
+    # --- Create the NEW instance for the buyer (no generate_on_sale) ---------
+    cursor.execute(
+        "INSERT INTO object_instances (object_id, condition_value, visibility) "
+        "VALUES (%s, 100, 'obvious')",
+        (object_id,),
+    )
+    new_instance = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO inventory_contents (inventory_id, instance_id, quantity) "
+        "VALUES (%s, %s, 1)",
+        (buyer_inventory_id, new_instance, 1),
+    )
+
+    # --- Decrement the seller's stock of the master copy (source_qty >= 1) ----
+    rows = database.execute_and_fetch_all(
+        cursor,
+        "SELECT ic.instance_id, ic.quantity FROM inventory_contents ic "
+        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+        "WHERE ic.inventory_id = %s AND oi.object_id = %s FOR UPDATE",
+        (seller_inventory_id, object_id),
+    )
+    seller_instance_id, seller_qty = rows[0]
+    if seller_qty <= 1:
+        cursor.execute(
+            "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s",
+            (seller_inventory_id, seller_instance_id),
+        )
+    else:
+        cursor.execute(
+            "UPDATE inventory_contents SET quantity = %s "
+            "WHERE inventory_id = %s AND instance_id = %s",
+            (seller_qty - 1, seller_inventory_id, seller_instance_id),
+        )
+
+    # --- Move payment ------------------------------------------------------
+    cur_inst = _currency_instance(cursor, buyer_currency_id)
+    buyer_gold = entities.get_quantity(buyer_inventory_id, buyer_currency_id)
+    seller_gold = entities.get_quantity(seller_inventory_id, buyer_currency_id)
+    _set_quantity(cursor, buyer_inventory_id, cur_inst, max(0, buyer_gold - 1))
+    _set_quantity(cursor, seller_inventory_id, cur_inst, seller_gold + 1)
+    return 1
+
+
+def _set_object_quantity(cursor, inventory_id, object_id, quantity):
+    """Set the quantity of an object definition in one inventory.
+
+    inventory_contents has UNIQUE(instance_id): each instance can live in at
+    most one inventory. If the inventory already holds this object, the existing
+    row is updated (or deleted at quantity 0); otherwise a fresh object_instance
+    is created for it. This keeps cross-inventory moves legal under the unique
+    constraint.
+    """
+    rows = database.execute_and_fetch_all(
+        cursor,
+        "SELECT ic.instance_id FROM inventory_contents ic "
+        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+        "WHERE ic.inventory_id = %s AND oi.object_id = %s",
+        (inventory_id, object_id),
+    )
+    if rows:
+        instance_id = rows[0][0]
+        if quantity <= 0:
+            cursor.execute(
+                "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s",
+                (inventory_id, instance_id),
+            )
+        else:
+            cursor.execute(
+                "UPDATE inventory_contents SET quantity = %s "
+                "WHERE inventory_id = %s AND instance_id = %s",
+                (quantity, inventory_id, instance_id),
+            )
+        return instance_id
+    if quantity <= 0:
+        return None
+    cursor.execute(
+        "INSERT INTO object_instances (object_id, condition_value, visibility) "
+        "VALUES (%s, 100, 'obvious')",
+        (object_id,),
+    )
+    new_instance = cursor.lastrowid
+    cursor.execute(
+        "INSERT INTO inventory_contents (inventory_id, instance_id, quantity) "
+        "VALUES (%s, %s, %s)",
+        (inventory_id, new_instance, quantity),
+    )
+    return new_instance
 
 
 def _set_quantity(cursor, inventory_id, instance_id, quantity):
@@ -385,11 +543,15 @@ def _set_quantity(cursor, inventory_id, instance_id, quantity):
             (inventory_id, instance_id),
         )
         return
-    cursor.execute(
+    # inventory_contents has UNIQUE(instance_id): an instance lives in at most
+    # one inventory at a time. Moving quantity to a new inventory must therefore
+    # UPDATE the existing row in place rather than INSERT a duplicate.
+    rows = database.execute_and_fetch_all(
+        cursor,
         "SELECT quantity FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s FOR UPDATE",
         (inventory_id, instance_id),
     )
-    if cursor.fetchone():
+    if rows:
         cursor.execute(
             "UPDATE inventory_contents SET quantity = %s WHERE inventory_id = %s AND instance_id = %s",
             (quantity, inventory_id, instance_id),
@@ -402,11 +564,12 @@ def _set_quantity(cursor, inventory_id, instance_id, quantity):
 
 
 def _decrement_quantity(cursor, inventory_id, instance_id):
-    cursor.execute(
+    rows = database.execute_and_fetch_all(
+        cursor,
         "SELECT quantity FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s FOR UPDATE",
         (inventory_id, instance_id),
     )
-    row = cursor.fetchone()
+    row = rows[0] if rows else None
     if not row:
         return
     if row[0] <= 1:
@@ -426,88 +589,26 @@ def _decrement_quantity(cursor, inventory_id, instance_id):
 # ---------------------------------------------------------------------------
 
 def sell_beer_to(buyer_name):
-    """Internal helper used when the Barmaid sells a Glass of Beer.
+    """Internal helper: the Barmaid sells a Glass of Beer.
 
-    In ONE transaction: resolve the existing Glass of Beer object definition,
-    ensure an instance exists in the Barmaid's inventory, transfer it to the
-    buyer, and move payment read from merchant_prices. Nothing is created or
-    transferred if the buyer cannot afford it.
+    Beer is a generate_on_sale commodity: the Barmaid holds a master copy of the
+    beer definition, and every purchase CREATES A NEW instance in the buyer's
+    inventory while her master stock is decremented and payment moves to her per
+    merchant_prices. The purchase itself is just a transfer_item call — the
+    generate_on_sale property on the object definition drives the generation
+    behavior. If the buyer cannot afford it or the Barmaid has no stock, nothing
+    changes.
     """
-    def _txn(conn):
-        cursor = conn.cursor()
-        try:
-            seller_resolved = entities.resolve_character("Barmaid")
-            if not seller_resolved["success"]:
-                return seller_resolved
-            seller = seller_resolved["character"]
+    seller_resolved = entities.resolve_character("Barmaid")
+    if not seller_resolved["success"]:
+        return seller_resolved
+    seller = seller_resolved["character"]
 
-            beer_resolved = entities.resolve_object_definition("Glass of Beer")
-            if not beer_resolved["success"]:
-                return beer_resolved
-            beer = beer_resolved["object"]
+    buyer_resolved = entities.resolve_character(buyer_name)
+    if not buyer_resolved["success"]:
+        return buyer_resolved
+    buyer = buyer_resolved["character"]
+    if buyer["character_id"] == seller["character_id"]:
+        return {"success": False, "error": "The Barmaid cannot buy her own beer."}
 
-            price = entities.merchant_price(seller["character_id"], beer["object_id"], conn=conn)
-            if price is None:
-                return {"success": False, "error": "The Barmaid does not sell Glass of Beer."}
-
-            buyer_resolved = entities.resolve_character(buyer_name)
-            if not buyer_resolved["success"]:
-                return buyer_resolved
-            buyer = buyer_resolved["character"]
-
-            buyer_currency_id = entities.resolve_currency_instance_id(None, conn=conn)
-            buyer_qty = entities.get_quantity(buyer["inventory_id"], buyer_currency_id, conn=conn)
-            if buyer_qty < price:
-                return {
-                    "success": False,
-                    "error": f"{buyer['name']} cannot afford the beer: has {buyer_qty} GP, price is {price} GP.",
-                }
-
-            cursor.execute(
-                "SELECT inventory_id FROM inventories WHERE inventory_id IN (%s, %s) FOR UPDATE",
-                (seller["inventory_id"], buyer["inventory_id"]),
-            )
-
-            cursor.execute(
-                "SELECT instance_id FROM object_instances WHERE object_id = %s LIMIT 1",
-                (beer["object_id"],),
-            )
-            row = cursor.fetchone()
-            instance_id = row[0] if row else None
-            if instance_id is None:
-                cursor.execute(
-                    "INSERT INTO object_instances (object_id, condition_value, visibility) "
-                    "VALUES (%s, 100, 'obvious')",
-                    (beer["object_id"],),
-                )
-                instance_id = cursor.lastrowid
-
-            # Add to the Barmaid's inventory (if not already there), then move to buyer.
-            barmaid_qty = entities.get_quantity(
-                seller["inventory_id"], beer["object_id"], conn=conn)
-            _set_quantity(cursor, seller["inventory_id"], instance_id, barmaid_qty + 1)
-            buyer_qty_after = entities.get_quantity(
-                buyer["inventory_id"], beer["object_id"], conn=conn)
-            _set_quantity(cursor, buyer["inventory_id"], instance_id, buyer_qty_after + 1)
-            _decrement_quantity(cursor, seller["inventory_id"], instance_id)
-
-            # Move payment: buyer loses price, Barmaid gains price.
-            _set_quantity(cursor, buyer["inventory_id"],
-                          _currency_instance(cursor, buyer_currency_id),
-                          max(0, entities.get_quantity(buyer["inventory_id"], buyer_currency_id, conn=conn) - price))
-            _set_quantity(cursor, seller["inventory_id"],
-                          _currency_instance(cursor, buyer_currency_id),
-                          entities.get_quantity(seller["inventory_id"], buyer_currency_id, conn=conn) + price)
-        finally:
-            cursor.close()
-
-        return {
-            "success": True,
-            "message": f"{buyer_name} bought a Glass of Beer from the Barmaid for {price} GP.",
-            "price_gp": price,
-        }
-
-    try:
-        return entities.database.transaction(_txn)
-    except entities.database.DatabaseError as exc:
-        return {"success": False, "error": str(exc)}
+    return transfer_item("Glass of Beer", "Barmaid", buyer_name, price=1)

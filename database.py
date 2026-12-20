@@ -29,11 +29,46 @@ class DatabaseError(Exception):
         self.cause = cause
 
 
-def get_connection_settings() -> dict:
-    """Return connection settings from the environment (already loaded).
+# When set (via set_test_mode, i.e. the --test-db CLI flag), all connection
+# settings come from the DB_*_TEST variables instead of the live ones. The live
+# database is only ever read/written when test mode is off.
+_test_mode = False
 
-    Raises DatabaseError listing only missing variable *names*, never values.
-    """
+
+def set_test_mode(enabled: bool):
+    """Switch all connection helpers to the DB_*_TEST credentials."""
+    global _test_mode, _txn_conn
+    close_shared_connection()
+    if _txn_conn is not None:
+        try:
+            _txn_conn.close()
+        except MySQLError:
+            pass
+        _txn_conn = None
+    _test_mode = bool(enabled)
+
+
+def is_test_mode() -> bool:
+    return _test_mode
+
+
+def _active_settings() -> dict:
+    """Return the active connection settings for the current mode."""
+    if _test_mode:
+        missing = [name for name in
+                   ("DB_HOST_TEST", "DB_NAME_TEST", "DB_USER_TEST", "DB_PASSWORD_TEST")
+                   if not os.environ.get(name)]
+        if missing:
+            raise DatabaseError(
+                "Missing required .env variables for test mode: " + ", ".join(missing)
+            )
+        return {
+            "host": os.environ["DB_HOST_TEST"],
+            "port": int(os.environ.get("DB_PORT_TEST") or 3306),
+            "database": os.environ["DB_NAME_TEST"],
+            "user": os.environ["DB_USER_TEST"],
+            "password": os.environ["DB_PASSWORD_TEST"],
+        }
     missing = [name for name in _REQUIRED_VARS if not os.environ.get(name)]
     if missing:
         raise DatabaseError(
@@ -46,6 +81,14 @@ def get_connection_settings() -> dict:
         "user": os.environ["DB_USER"],
         "password": os.environ["DB_PASSWORD"],
     }
+
+
+def get_connection_settings() -> dict:
+    """Return connection settings from the environment (already loaded).
+
+    Raises DatabaseError listing only missing variable *names*, never values.
+    """
+    return _active_settings()
 
 
 def get_connection():
@@ -86,7 +129,7 @@ def _get_shared_connection():
 
 
 def close_shared_connection():
-    """Close the shared read connection (used on shutdown)."""
+    """Close the shared read connection (used on shutdown / mode switch)."""
     global _shared_conn
     if _shared_conn is not None:
         try:
@@ -94,6 +137,38 @@ def close_shared_connection():
         except MySQLError:
             pass
         _shared_conn = None
+
+
+# A cached connection for write transactions. Opening a fresh connection per
+# transaction() call means a full TCP + auth handshake against the remote
+# server every time — with dozens of tool calls that dominates runtime. This
+# cache keeps one warm connection; a reentrancy guard makes nested
+# transaction() calls join the outer transaction instead of opening a second
+# connection (which would let an inner commit escape the outer rollback).
+_txn_conn = None
+_txn_depth = 0
+
+
+def _get_txn_connection():
+    global _txn_conn
+    if _txn_conn is None or not _txn_conn.is_connected():
+        if _txn_conn is not None:
+            try:
+                _txn_conn.close()
+            except MySQLError:
+                pass
+        _txn_conn = get_connection()
+    return _txn_conn
+
+
+def _invalidate_txn_connection():
+    global _txn_conn
+    if _txn_conn is not None:
+        try:
+            _txn_conn.close()
+        except MySQLError:
+            pass
+        _txn_conn = None
 
 
 def fetch_all(query: str, params: tuple | list = ()) -> list:
@@ -128,33 +203,66 @@ def fetch_one(query: str, params: tuple | list = ()):
     return rows[0] if rows else None
 
 
+def execute_and_fetch_all(cursor, query: str, params: tuple | list = ()) -> list:
+    """Execute a query on `cursor`, fully consuming the result set.
+
+    mysql-connector-python (recent versions) tracks a pending result and raises
+    InternalError("Unread result found") when a new statement is executed while
+    a SELECT result is still buffered. Locking reads (FOR UPDATE) followed by
+    further statements on the same cursor must therefore consume the rows
+    immediately. Returns the fetched rows and leaves the connection ready for
+    the next execute.
+    """
+    cursor.execute(query, params)
+    return cursor.fetchall()
+
+
 def transaction(operations):
     """Run `operations(conn)` inside one transaction.
 
     Commits on success; rolls back everything on any exception.
     `operations` receives an open connection and may call helper functions
     with that connection. Returns whatever `operations` returns.
+
+    A warm connection is reused across calls to avoid a TCP+auth handshake per
+    transaction. Nested transaction() calls join the outer transaction (a
+    single connection, one commit/rollback at the outermost level), so an
+    inner failure can no longer commit behind the outer transaction's back.
     """
-    conn = None
+    global _txn_depth
+    _txn_depth += 1
     try:
-        conn = get_connection()
+        conn = _get_txn_connection()
         result = operations(conn)
-        conn.commit()
+        if _txn_depth == 1:
+            conn.commit()
         return result
     except MySQLError as exc:
-        if conn is not None and conn.is_connected():
-            try:
-                conn.rollback()
-            except MySQLError:
-                pass
-        if isinstance(exc, DatabaseError):
-            raise
+        if _txn_depth <= 1:
+            conn = _get_txn_connection()
+            if conn.is_connected():
+                try:
+                    conn.rollback()
+                except MySQLError:
+                    pass
+                _invalidate_txn_connection()
+        # Log the real underlying error (sanitized: no credentials). The
+        # LLM-facing message stays generic; the detail goes here.
+        try:
+            from main import log_activity
+            import traceback as _tb
+            log_activity("db_transaction_error", {
+                "errno": getattr(exc, "errno", None),
+                "msg": str(exc),
+                "traceback": _tb.format_exc(),
+            })
+        except Exception:
+            pass
         raise DatabaseError(
             "Database transaction failed and was rolled back.", cause=exc
         ) from exc
     finally:
-        if conn is not None and conn.is_connected():
-            conn.close()
+        _txn_depth -= 1
 
 
 def test_connection() -> tuple[bool, str]:

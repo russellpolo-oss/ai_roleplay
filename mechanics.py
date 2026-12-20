@@ -4,6 +4,7 @@ The LLM decides *intent*; this module decides *outcomes*. Damage and healing
 amounts are always calculated here, never supplied by the LLM.
 """
 
+import database
 import entities
 
 # Damage rule: base weapon damage scales with the wielder's Strength.
@@ -86,8 +87,10 @@ def _use_weapon(conn, character, weapon, target_name):
 
     cursor = conn.cursor()
     try:
-        # Lock the target row to avoid concurrent HP writes.
-        cursor.execute(
+        # Lock the target row to avoid concurrent HP writes. Consume the
+        # locking read immediately (connector: no unread result sets).
+        database.execute_and_fetch_all(
+            cursor,
             "SELECT hp_current FROM characters WHERE character_id = %s FOR UPDATE",
             (target["character_id"],),
         )
@@ -137,7 +140,8 @@ def _use_consumable(conn, character, obj, target_name):
 
     cursor = conn.cursor()
     try:
-        cursor.execute(
+        database.execute_and_fetch_all(
+            cursor,
             "SELECT hp_current, hp_max FROM characters WHERE character_id = %s FOR UPDATE",
             (character["character_id"],),
         )
@@ -170,30 +174,39 @@ def _use_consumable(conn, character, obj, target_name):
 
 
 def _consume_quantity(conn, inventory_id, object_id):
-    """Decrement quantity by one; delete the row when it reaches zero."""
+    """Decrement quantity by one for an object definition in an inventory.
+
+    Sums across ALL instances of the object in that inventory (generated goods
+    like purchased beer create fresh instance rows), decrementing the instance
+    that holds the quantity; deletes the row when it reaches zero.
+    """
     cursor = conn.cursor()
     try:
-        cursor.execute(
-            "SELECT quantity FROM inventory_contents WHERE inventory_id = %s "
-            "AND instance_id = (SELECT instance_id FROM object_instances WHERE object_id = %s) "
-            "FOR UPDATE",
+        rows = database.execute_and_fetch_all(
+            cursor,
+            "SELECT ic.instance_id, ic.quantity FROM inventory_contents ic "
+            "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+            "WHERE ic.inventory_id = %s AND oi.object_id = %s FOR UPDATE",
             (inventory_id, object_id),
         )
-        row = cursor.fetchone()
-        if not row:
+        target = None
+        for instance_id, quantity in rows:
+            if quantity >= 1:
+                target = (instance_id, quantity)
+                break
+        if target is None:
             return
-        quantity = row[0]
+        instance_id, quantity = target
         if quantity <= 1:
             cursor.execute(
-                "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = "
-                "(SELECT instance_id FROM object_instances WHERE object_id = %s)",
-                (inventory_id, object_id),
+                "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s",
+                (inventory_id, instance_id),
             )
         else:
             cursor.execute(
                 "UPDATE inventory_contents SET quantity = %s WHERE inventory_id = %s "
-                "AND instance_id = (SELECT instance_id FROM object_instances WHERE object_id = %s)",
-                (quantity - 1, inventory_id, object_id),
+                "AND instance_id = %s",
+                (quantity - 1, inventory_id, instance_id),
             )
     finally:
         cursor.close()
