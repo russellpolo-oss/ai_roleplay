@@ -1,0 +1,435 @@
+"""Entity resolution and validation utilities.
+
+All name matching is case-insensitive and tolerates minor naming variations.
+Every public function returns a structured result dict with `success`, `error`,
+and data fields — raw SQL errors are never propagated to the LLM layer.
+
+All lookups resolve names dynamically from the database; no IDs are hardcoded.
+"""
+
+import difflib
+import json
+import re
+
+import database
+
+# Name of the active player for Phase 1.
+ACTIVE_PLAYER = "Thorin"
+
+CURRENCY_NAME = "Gold Pieces"
+CURRENCY_CATEGORY = "currency"
+
+# Visibility levels that are revealed automatically (per location view).
+AUTO_VISIBLE = ("obvious",)
+
+FUZZY_CUTOFF = 0.6
+
+
+def _normalize(name: str) -> str:
+    """Lowercase, strip punctuation/extra whitespace for tolerant matching."""
+    return re.sub(r"[^a-z0-9 ]+", "", (name or "").strip().lower())
+
+
+def _tokens(name: str) -> list:
+    return _normalize(name).split()
+
+
+def _score(query_norm: str, candidate: str) -> float:
+    """Similarity score in [0, 1] between a query and a candidate name."""
+    q, c = _normalize(query_norm), _normalize(candidate)
+    if not q or not c:
+        return 0.0
+    if q == c:
+        return 1.0
+    # Fuzzy fallback for minor spelling/naming variations.
+    return difflib.SequenceMatcher(None, q, c).ratio()
+
+
+def _materially_different(a: dict, b: dict) -> bool:
+    """True if two candidates represent materially different entities."""
+    if a["kind"] != b["kind"]:
+        return True
+    if a["kind"] == "character":
+        # Same character name but different type/location counts as different.
+        return a.get("character_type") != b.get("character_type")
+    return a.get("object_id") != b.get("object_id")
+
+
+# ---------------------------------------------------------------------------
+# Argument validation
+# ---------------------------------------------------------------------------
+
+def validate_identifier(name, field="name"):
+    """Validate a required natural-language identifier string."""
+    if not isinstance(name, str) or not name.strip():
+        return {"success": False, "error": f"{field} must be a non-empty string."}
+    if len(name.strip()) > 150:
+        return {"success": False, "error": f"{field} is too long (max 150 chars)."}
+    return {"success": True}
+
+
+def validate_mood_intensity(value):
+    if not isinstance(value, int) or isinstance(value, bool):
+        return {"success": False, "error": "new_mood_intensity must be an integer."}
+    if not 1 <= value <= 10:
+        return {"success": False, "error": "new_mood_intensity must be between 1 and 10."}
+    return {"success": True}
+
+
+# ---------------------------------------------------------------------------
+# Database-backed lookups (module-level helpers use their own connections;
+# transaction-aware variants accept an open connection)
+# ---------------------------------------------------------------------------
+
+def resolve_character(name, conn=None):
+    """Resolve a character by name. Returns {'success', 'character'|...}."""
+    check = validate_identifier(name, "character name")
+    if not check["success"]:
+        return check
+    query = (
+        "SELECT character_id, name, character_type, description, personality, "
+        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity "
+        "FROM characters WHERE name = %s"
+    )
+    rows = database.fetch_all(query, (name.strip(),)) if conn is None else _fetch(conn, query, (name.strip(),))
+    if len(rows) == 1:
+        return {"success": True, "character": _char_row(rows[0])}
+    if len(rows) > 1:
+        return {"success": False, "error": f"Multiple characters named '{name}' found."}
+    # Tolerant fallback: fuzzy match against all names.
+    return _fuzzy_resolve_character(name)
+
+
+def _fetch(conn, query, params):
+    cursor = conn.cursor()
+    try:
+        cursor.execute(query, params)
+        return cursor.fetchall()
+    finally:
+        cursor.close()
+
+
+def _char_row(row):
+    return {
+        "character_id": row[0],
+        "name": row[1],
+        "character_type": row[2],
+        "description": row[3],
+        "personality": row[4],
+        "location_id": row[5],
+        "inventory_id": row[6],
+        "hp_current": row[7],
+        "hp_max": row[8],
+        "status": row[9],
+        "mood": row[10],
+        "mood_intensity": row[11],
+    }
+
+
+def _fuzzy_resolve_character(name):
+    rows = database.fetch_all(
+        "SELECT character_id, name, character_type, description, personality, "
+        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity "
+        "FROM characters"
+    )
+    candidates = sorted(
+        (( _score(name, r[1]), r) for r in rows), key=lambda pair: pair[0], reverse=True
+    )
+    matches = [r for score, r in candidates if score >= FUZZY_CUTOFF]
+    if not matches:
+        return {"success": False, "error": f"No character matching '{name}' was found."}
+    if len(matches) == 1:
+        return {"success": True, "character": _char_row(matches[0])}
+    # Multiple materially different matches: report ambiguity.
+    names = sorted({r[1] for r in matches})
+    return {
+        "success": False,
+        "ambiguous": True,
+        "error": f"Multiple characters match '{name}': {', '.join(names)}. Be more specific.",
+        "candidates": names,
+    }
+
+
+def resolve_location(name=None, conn=None):
+    """Resolve a location by name; if name is None, resolve the active player's
+    current location."""
+    if name is None:
+        row = database.fetch_one(
+            "SELECT l.location_id, l.name, l.description, l.terrain, l.inventory_id "
+            "FROM characters c JOIN locations l ON c.location_id = l.location_id "
+            "WHERE c.name = %s AND c.character_type = 'player'",
+            (ACTIVE_PLAYER,),
+        )
+        if row is None:
+            return {"success": False, "error": f"Active player '{ACTIVE_PLAYER}' not found."}
+        return {"success": True, "location": _loc_row(row)}
+    check = validate_identifier(name, "location name")
+    if not check["success"]:
+        return check
+    query = (
+        "SELECT location_id, name, description, terrain, inventory_id "
+        "FROM locations WHERE name = %s"
+    )
+    if conn is not None:
+        rows = _fetch(conn, query, (name.strip(),))
+    else:
+        rows = database.fetch_all(query, (name.strip(),))
+    if len(rows) == 1:
+        return {"success": True, "location": _loc_row(rows[0])}
+    if len(rows) > 1:
+        return {"success": False, "error": f"Multiple locations named '{name}'."}
+    return {"success": False, "error": f"No location matching '{name}' was found."}
+
+
+def _loc_row(row):
+    return {
+        "location_id": row[0],
+        "name": row[1],
+        "description": row[2],
+        "terrain": row[3],
+        "inventory_id": row[4],
+    }
+
+
+def resolve_object_definition(name, conn=None):
+    """Resolve an object *definition* (the objects table) by name."""
+    check = validate_identifier(name, "object name")
+    if not check["success"]:
+        return check
+    query = (
+        "SELECT object_id, name, category, description, weight, value, properties "
+        "FROM objects WHERE name = %s"
+    )
+    rows = database.fetch_all(query, (name.strip(),)) if conn is None else _fetch(conn, query, (name.strip(),))
+    if len(rows) == 1:
+        return {"success": True, "object": _obj_row(rows[0])}
+    if len(rows) > 1:
+        return {"success": False, "error": f"Multiple object definitions named '{name}'."}
+    return {"success": False, "error": f"No object matching '{name}' was found."}
+
+
+def _obj_row(row):
+    return {
+        "object_id": row[0],
+        "name": row[1],
+        "category": row[2],
+        "description": row[3],
+        "weight": row[4],
+        "value": row[5],
+        "properties": _parse_json(row[6]),
+    }
+
+
+def _parse_json(raw):
+    if raw is None:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def resolve_inventory(name, conn=None):
+    """Resolve an inventory by its character owner name or inventory name."""
+    check = validate_identifier(name, "inventory name")
+    if not check["success"]:
+        return check
+    query = "SELECT inventory_id, name FROM inventories WHERE name = %s"
+    rows = database.fetch_all(query, (name.strip(),)) if conn is None else _fetch(conn, query, (name.strip(),))
+    if not rows:
+        # Maybe it's a character name — use that character's inventory.
+        resolved = resolve_character(name)
+        if resolved.get("success"):
+            inv = resolved["character"]["inventory_id"]
+            row = database.fetch_one(
+                "SELECT inventory_id, name FROM inventories WHERE inventory_id = %s",
+                (inv,),
+            )
+            if row:
+                return {"success": True, "inventory_id": row[0], "inventory_name": row[1]}
+        return {"success": False, "error": f"No inventory matching '{name}' was found."}
+    if len(rows) == 1:
+        return {"success": True, "inventory_id": rows[0][0], "inventory_name": rows[0][1]}
+    return {"success": False, "error": f"Multiple inventories named '{name}'."}
+
+
+def resolve_currency_instance_id(character_id, conn=None):
+    """Resolve the Gold Pieces object definition id (for currency handling)."""
+    query = "SELECT object_id FROM objects WHERE category = %s AND name = %s"
+    row = database.fetch_one(query, (CURRENCY_CATEGORY, CURRENCY_NAME)) if conn is None else _fetch(
+        conn, query, (CURRENCY_CATEGORY, CURRENCY_NAME))
+    return row[0] if row else None
+
+
+def get_quantity(inventory_id, object_id, conn=None):
+    """Return the quantity of an object in an inventory (0 if absent)."""
+    query = (
+        "SELECT ic.quantity FROM inventory_contents ic "
+        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+        "WHERE ic.inventory_id = %s AND oi.object_id = %s"
+    )
+    rows = _fetch(conn, query, (inventory_id, object_id)) if conn is not None \
+        else database.fetch_all(query, (inventory_id, object_id))
+    return rows[0][0] if rows else 0
+
+
+def get_instance(inventory_id, object_id, conn=None):
+    """Resolve the object instance of a given definition in an inventory."""
+    query = (
+        "SELECT oi.instance_id, oi.custom_name, oi.condition_value, oi.visibility, "
+        "oi.properties_override, oi.notes, oi.contents_inventory_id "
+        "FROM object_instances oi "
+        "JOIN inventory_contents ic ON ic.instance_id = oi.instance_id "
+        "WHERE ic.inventory_id = %s AND oi.object_id = %s"
+    )
+    rows = database.fetch_all(query, (inventory_id, object_id)) if conn is None else _fetch(
+        conn, query, (inventory_id, object_id))
+    if rows:
+        return {
+            "instance_id": rows[0][0],
+            "custom_name": rows[0][1],
+            "condition_value": rows[0][2],
+            "visibility": rows[0][3],
+            "properties_override": _parse_json(rows[0][4]),
+            "notes": rows[0][5],
+            "contents_inventory_id": rows[0][6],
+        }
+    return None
+
+
+def objects_in_inventory(inventory_id, conn=None, visibility=None):
+    """List objects in an inventory with visibility. `visibility` filters."""
+    query = (
+        "SELECT oi.object_id, o.name, o.category, o.description, o.value, o.properties, "
+        "oi.instance_id, oi.custom_name, oi.condition_value, oi.visibility, oi.notes, ic.quantity "
+        "FROM inventory_contents ic "
+        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+        "JOIN objects o ON oi.object_id = o.object_id "
+        "WHERE ic.inventory_id = %s"
+    )
+    params = [inventory_id]
+    if visibility is not None:
+        query += " AND oi.visibility = %s"
+        params.append(visibility)
+    if conn is not None:
+        rows = _fetch(conn, query, tuple(params))
+    else:
+        rows = database.fetch_all(query, tuple(params))
+    return [
+        {
+            "object_id": r[0], "name": r[1], "category": r[2],
+            "description": r[3], "value": r[4], "properties": _parse_json(r[5]),
+            "instance_id": r[6], "custom_name": r[7],
+            "condition_value": r[8], "visibility": r[9], "notes": r[10],
+            "quantity": r[11],
+        }
+        for r in rows
+    ]
+
+
+def characters_in_location(location_id, conn=None):
+    query = (
+        "SELECT character_id, name, character_type, description, personality, "
+        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity "
+        "FROM characters WHERE location_id = %s ORDER BY character_type, name"
+    )
+    rows = database.fetch_all(query, (location_id,)) if conn is None else _fetch(conn, query, (location_id,))
+    return [_char_row(r) for r in rows]
+
+
+def character_notes(character_id, limit=10, conn=None):
+    query = (
+        "SELECT note_id, created_at, source, note FROM character_notes "
+        "WHERE character_id = %s ORDER BY created_at DESC, note_id DESC LIMIT %s"
+    )
+    rows = database.fetch_all(query, (character_id, limit)) if conn is None else _fetch(
+        conn, query, (character_id, limit))
+    return [
+        {"note_id": r[0], "created_at": str(r[1]), "source": r[2], "note": r[3]}
+        for r in rows
+    ]
+
+
+def merchant_price(character_id, object_id, conn=None):
+    row = database.fetch_one(
+        "SELECT price FROM merchant_prices WHERE character_id = %s AND object_id = %s",
+        (character_id, object_id),
+    ) if conn is None else _fetch(
+        conn, "SELECT price FROM merchant_prices WHERE character_id = %s AND object_id = %s",
+        (character_id, object_id))
+    return row[0] if row else None
+
+
+def is_visible(instance_visibility, include_inspect=False):
+    """Visibility rules: 'obvious' always; 'inspect' only on inspection;
+    'hidden' never automatically."""
+    if instance_visibility == "obvious":
+        return True
+    if include_inspect and instance_visibility == "inspect":
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Entity resolution for the inspect tool (objects + characters at a location)
+# ---------------------------------------------------------------------------
+
+def resolve_entity_at_location(name, location_id):
+    """Resolve an entity name against characters in the location, obvious room
+    inventory, and inventories of characters present. Returns ambiguity results
+    when multiple materially different entities match."""
+    check = validate_identifier(name, "entity name")
+    if not check["success"]:
+        return check
+
+    candidates = []
+
+    # Characters present in the location.
+    for char in characters_in_location(location_id):
+        if _score(name, char["name"]) >= FUZZY_CUTOFF:
+            candidates.append({"kind": "character", "entity": char})
+
+    # Room-level inventory at the location.
+    loc = database.fetch_one(
+        "SELECT inventory_id FROM locations WHERE location_id = %s", (location_id,))
+    if loc:
+        for obj in objects_in_inventory(loc[0]):
+            display = obj.get("custom_name") or obj["name"]
+            if _score(name, display) >= FUZZY_CUTOFF and obj["visibility"] in ("obvious", "inspect"):
+                candidates.append({"kind": "object", "entity": obj, "room_inventory": True})
+
+    # Objects carried by characters present in the location.
+    for char in characters_in_location(location_id):
+        for obj in objects_in_inventory(char["inventory_id"]):
+            display = obj.get("custom_name") or obj["name"]
+            if _score(name, display) >= FUZZY_CUTOFF and obj["visibility"] in ("obvious", "inspect"):
+                candidates.append({"kind": "object", "entity": obj, "carrier": char["name"]})
+
+    if not candidates:
+        return {"success": False, "error": f"No entity matching '{name}' was found here."}
+
+    # Group by display name; ambiguity only when materially different entities
+    # share the same matched name with different kinds/ids.
+    kinds = {c["kind"] for c in candidates}
+    if len(kinds) > 1:
+        return {
+            "success": False,
+            "ambiguous": True,
+            "error": f"'{name}' matches multiple kinds of entity here ({', '.join(sorted(kinds))}). Be more specific.",
+            "candidates": sorted({str(c.get("custom_name") or c.get("name")) for c in candidates}),
+        }
+
+    if len(candidates) > 1:
+        names = {str(c["entity"].get("custom_name") or c["entity"]["name"]) for c in candidates}
+        object_ids = {c["entity"].get("instance_id") for c in candidates if c["kind"] == "object"}
+        char_ids = {c["entity"]["character_id"] for c in candidates if c["kind"] == "character"}
+        if len(names) > 1 or len(object_ids) > 1 or len(char_ids) > 1:
+            return {
+                "success": False,
+                "ambiguous": True,
+                "error": f"Multiple different entities match '{name}': {', '.join(sorted(names))}.",
+                "candidates": sorted(names),
+            }
+
+    return {"success": True, "matches": candidates}

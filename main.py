@@ -1,0 +1,192 @@
+"""Local AI Dungeon Master — Phase 1 POC entry point.
+
+Wires the five game tools to a local Ollama model. The LLM never touches SQL:
+it may only call the five tools defined in tool_definitions.py, which dispatch
+to the implementations in game_tools.py.
+
+Usage:
+    python main.py                 # interactive chat loop
+    python main.py --validate      # run the validation harness instead
+"""
+
+import datetime
+import json
+import os
+import sys
+
+import tool_definitions
+
+try:
+    import requests
+except ImportError:  # requests is only needed for the Ollama loop
+    requests = None
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+DEFAULT_MODEL = "qwen4-128k:latest"
+
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+ACTIVITY_LOG_PATH = os.path.join(PROJECT_ROOT, "activity.log")
+
+SYSTEM_PROMPT = """You are the Dungeon Master of a fantasy RPG set in a tavern. \
+You interpret the player's intent, narrate the game, and roleplay NPCs in character.
+
+## Absolute rules
+- NEVER invent game state: room contents, inventory, HP, mood, prices, or object \
+properties all come from tool results. If you have not seen it via a tool, it does not exist.
+- NEVER decide damage, healing amounts, or prices — those are calculated by the tools.
+- Only the five provided tools may change the world. Do not claim an action \
+succeeded unless the tool result shows "success": true. If a tool returns an \
+error, adjust your call and retry ONCE with corrected arguments; if it fails \
+again, narrate the failure in-fiction instead of retrying in a loop.
+
+## How to call the tools
+- get_location() — takes NO arguments. Call it whenever you need to see the \
+current room: its description, obvious objects, characters present, their moods \
+and recent notes, and what characters carry. Hidden or inspect-only things are \
+never shown; that is intentional.
+- inspect_entity(entity) — takes ONE string argument named "entity": the name \
+of a single object or character (e.g. "Barmaid", "Dagger"). If the result is \
+ambiguous, call it again with a more specific name.
+- interact(npc_identifier, action, new_mood, new_mood_intensity) — for social \
+play with an NPC who is in the current room. "action" is a SHORT summary of \
+what the player/NPC did (keep it under about 120 characters, e.g. "Player \
+flirts with the barmaid"). "new_mood" is a short mood label (max 150 chars). \
+"new_mood_intensity" is an integer from 1 to 10 — REQUIRED and must be in \
+range. This tool only changes mood and notes; it cannot affect HP or items.
+- use_object(character, object, target) — mechanical effects (attacks, \
+consumables). target is a character name or "self". The tool calculates all \
+damage/healing; do not state numbers the tool did not return. Unsupported uses \
+return an explanation — relay it in-fiction.
+- transfer_item(object, source, destination, price) — moves an item between \
+characters' inventories. Use for gifts, theft, and sales. "price" (optional, \
+integer) is ONLY for a sale and must equal the seller's merchant price or the \
+call fails. The tool validates funds and rolls back on any failure.
+
+## Style
+- Narrate vividly but concisely. Speak NPC dialogue in their voice (the Barmaid \
+has a Cockney accent). React to tool results, never contradict them."""
+
+
+def log_activity(entry_type, detail):
+    """Append one timestamped JSON-lines record to the activity log."""
+    try:
+        record = {"timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+                  "type": entry_type}
+        record.update(detail)
+        with open(ACTIVITY_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, default=str, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # logging must never break the game loop
+
+
+def dispatch_tool(name, arguments):
+    """Execute one LLM-facing tool by name with validated arguments."""
+    fn = tool_definitions.get_tool_function(name)
+    if fn is None:
+        return {"success": False, "error": f"Unknown tool: {name}"}
+    try:
+        return fn(**arguments)
+    except TypeError as exc:
+        return {"success": False, "error": f"Invalid arguments for {name}: {exc}"}
+
+
+def _run_validation():
+    import validate_tools
+
+    sys.exit(validate_tools.main())
+
+
+def _handle_model_message(message, messages):
+    """Print any narration from a model message and append it to history."""
+    if message.get("content"):
+        print(f"\nDM> {message['content']}")
+        log_activity("llm_message", {"content": message["content"]})
+    messages.append(message)
+
+
+def chat_loop(model):
+    if requests is None:
+        print("The 'requests' package is required for the Ollama chat loop "
+              "(pip install requests). Use --validate to run validation instead.")
+        return 1
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    print(f"Connected target: {OLLAMA_URL} (model: {model})")
+    print("Type your action as the player. 'quit' to exit.")
+    print(f"Activity log: {ACTIVITY_LOG_PATH}")
+    log_activity("session_start", {"model": model})
+
+    while True:
+        try:
+            user_input = input("\nYou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user_input:
+            continue
+        if user_input.lower() in ("quit", "exit"):
+            break
+
+        log_activity("player", {"content": user_input})
+        messages.append({"role": "user", "content": user_input})
+
+        for _round in range(8):  # bound tool-call rounds per player turn
+            payload = {
+                "model": model,
+                "messages": messages,
+                "tools": tool_definitions.get_tool_definitions(),
+                "stream": False,
+            }
+            try:
+                response = requests.post(OLLAMA_URL, json=payload, timeout=300)
+                response.raise_for_status()
+                data = response.json()
+            except Exception as exc:
+                print(f"Ollama request failed: {exc}")
+                log_activity("error", {"stage": "ollama_request", "detail": str(exc)})
+                messages.pop()
+                break
+
+            message = data.get("message", {})
+            tool_calls = message.get("tool_calls") or []
+            _handle_model_message(message, messages)
+
+            if not tool_calls:
+                break
+
+            for call in tool_calls:
+                fn_name = call.get("function", {}).get("name")
+                fn_args = call.get("function", {}).get("arguments", {})
+                if isinstance(fn_args, str):
+                    try:
+                        fn_args = json.loads(fn_args)
+                    except json.JSONDecodeError:
+                        fn_args = {}
+                if not isinstance(fn_args, dict):
+                    fn_args = {}
+                log_activity("tool_call", {"tool": fn_name, "arguments": fn_args})
+                result = dispatch_tool(fn_name, fn_args)
+                log_activity("tool_result", {"tool": fn_name, "result": result})
+                print(f"  [tool] {fn_name} -> {json.dumps(result, default=str)[:400]}")
+                messages.append({
+                    "role": "tool",
+                    "content": json.dumps(result, default=str),
+                })
+
+        log_activity("turn_end", {})
+
+    log_activity("session_end", {})
+    return 0
+
+
+def main():
+    if "--validate" in sys.argv:
+        return _run_validation()
+    model = DEFAULT_MODEL
+    for i, arg in enumerate(sys.argv):
+        if arg == "--model" and i + 1 < len(sys.argv):
+            model = sys.argv[i + 1]
+    return chat_loop(model)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

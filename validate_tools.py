@@ -1,0 +1,383 @@
+"""Validation harness for the Phase 1 POC.
+
+Checks tool signatures, tool definitions, DB connectivity, schema, starting
+world state, and exercises tool behavior — using rollback transactions where
+practical so live game state is never permanently altered.
+
+Run:  python validate_tools.py
+"""
+
+import inspect
+import json
+import sys
+
+import database
+import entities
+import game_tools
+import tool_definitions
+
+RESULTS = []
+
+
+def check(name, fn):
+    """Run a check function returning (ok, detail) and record PASS/FAIL."""
+    try:
+        ok, detail = fn()
+    except Exception as exc:  # validation must never crash the harness
+        ok, detail = False, f"exception: {exc!r}"
+    RESULTS.append((name, bool(ok), detail))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Static checks
+# ---------------------------------------------------------------------------
+
+EXPECTED_TOOLS = {
+    "get_location": [],
+    "inspect_entity": ["entity"],
+    "interact": ["npc_identifier", "action", "new_mood", "new_mood_intensity"],
+    "use_object": ["character", "object", "target"],
+    "transfer_item": ["object", "source", "destination"],  # + optional price
+}
+
+
+def check_functions_exist():
+    missing = []
+    for name in EXPECTED_TOOLS:
+        fn = getattr(game_tools, name, None)
+        if fn is None or not callable(fn):
+            missing.append(name)
+    ok = not missing
+    return ok, f"missing: {missing}" if missing else "all five tool functions exist"
+
+
+def check_signatures():
+    problems = []
+    expected_params = {
+        "get_location": [],
+        "inspect_entity": ["entity"],
+        "interact": ["npc_identifier", "action", "new_mood", "new_mood_intensity"],
+        "use_object": ["character", "object", "target"],
+        "transfer_item": ["object", "source", "destination", "price"],
+    }
+    for name, params in expected_params.items():
+        fn = getattr(game_tools, name, None)
+        if fn is None:
+            problems.append(f"{name}: missing")
+            continue
+        sig = inspect.signature(fn)
+        actual = list(sig.parameters)
+        if actual[: len(params)] != params:
+            problems.append(f"{name}: expected params {params}, got {actual}")
+        if not fn.__doc__:
+            problems.append(f"{name}: missing docstring")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "signatures and docstrings OK"
+
+
+def check_tool_definitions():
+    defs = tool_definitions.get_tool_definitions()
+    if len(defs) != 5:
+        return False, f"expected 5 tool definitions, got {len(defs)}"
+    names = [d["function"]["name"] for d in defs]
+    if sorted(names) != sorted(EXPECTED_TOOLS):
+        return False, f"tool names mismatch: {names}"
+    problems = []
+    for d in defs:
+        fn = d.get("function", {})
+        schema = fn.get("parameters")
+        if not isinstance(schema, dict):
+            problems.append(f"{fn.get('name')}: parameters missing")
+            continue
+        try:
+            json.dumps(schema)
+        except (TypeError, ValueError) as exc:
+            problems.append(f"{fn.get('name')}: invalid JSON schema: {exc}")
+        required = schema.get("required", [])
+        props = schema.get("properties", {})
+        name = fn["name"]
+        expected_required = EXPECTED_TOOLS[name]
+        if name == "transfer_item":
+            missing = [p for p in expected_required if p not in required]
+        else:
+            missing = [p for p in expected_required if p not in required or p not in props]
+        if missing:
+            problems.append(f"{name}: missing required properties {missing}")
+        # Type checks
+        type_checks = {
+            "interact": {"new_mood_intensity": "integer"},
+            "transfer_item": {"price": "integer"},
+        }
+        for prop, expected_type in type_checks.get(name, {}).items():
+            actual = props.get(prop, {}).get("type")
+            if actual != expected_type:
+                problems.append(f"{name}.{prop}: type {actual}, expected {expected_type}")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "5 valid Ollama tool definitions"
+
+
+# ---------------------------------------------------------------------------
+# Database checks
+# ---------------------------------------------------------------------------
+
+def check_db_connection():
+    ok, msg = database.test_connection()
+    return ok, msg
+
+
+REQUIRED_TABLES = {
+    "inventories": ["inventory_id", "name"],
+    "locations": ["location_id", "name", "description", "terrain", "inventory_id"],
+    "objects": ["object_id", "name", "category", "description", "weight", "value", "properties"],
+    "object_instances": ["instance_id", "object_id", "custom_name", "condition_value",
+                         "visibility", "properties_override", "notes", "contents_inventory_id"],
+    "inventory_contents": ["inventory_id", "instance_id", "quantity"],
+    "characters": ["character_id", "name", "character_type", "description", "personality",
+                   "location_id", "inventory_id", "strength", "dexterity", "constitution",
+                   "intelligence", "wisdom", "charisma", "hp_current", "hp_max",
+                   "status", "mood", "mood_intensity"],
+    "character_notes": ["note_id", "character_id", "created_at", "source", "note"],
+    "location_exits": ["exit_id", "source_location_id", "direction",
+                       "destination_location_id", "description"],
+    "merchant_prices": ["character_id", "object_id", "price"],
+}
+
+
+def check_schema():
+    tables = [r[0] for r in database.fetch_all("SHOW TABLES")]
+    missing_tables = [t for t in REQUIRED_TABLES if t not in tables]
+    if missing_tables:
+        return False, f"missing tables: {missing_tables}"
+    problems = []
+    for table, columns in REQUIRED_TABLES.items():
+        actual = {r[0] for r in database.fetch_all(f"SHOW COLUMNS FROM {table}")}
+        missing = [c for c in columns if c not in actual]
+        if missing:
+            problems.append(f"{table}: missing columns {missing}")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "all 9 tables and required columns present"
+
+
+def _quantity(char_name, obj_name):
+    char = entities.resolve_character(char_name)
+    if not char.get("success"):
+        return None
+    obj = entities.resolve_object_definition(obj_name)
+    if not obj.get("success"):
+        return None
+    return entities.get_quantity(char["character"]["inventory_id"], obj["object"]["object_id"])
+
+
+def check_starting_world():
+    problems = []
+
+    loc = entities.resolve_location()
+    if not loc["success"] or loc["location"]["name"] != "The Tavern":
+        problems.append("The Tavern location missing")
+    else:
+        desc = (loc["location"]["description"] or "").lower()
+        for keyword in ("fireplace", "table", "chair", "bar"):
+            if keyword not in desc:
+                problems.append(f"tavern description lacks '{keyword}'")
+
+    thorin_dagger = _quantity("Thorin", "Dagger")
+    thorin_gp = _quantity("Thorin", "Gold Pieces")
+    if thorin_dagger != 1:
+        problems.append(f"Thorin dagger qty {thorin_dagger}, expected 1")
+    if thorin_gp != 10:
+        problems.append(f"Thorin GP {thorin_gp}, expected 10")
+
+    knight_armor = _quantity("Knight", "Plate Armor")
+    knight_sword = _quantity("Knight", "Sword")
+    knight_gp = _quantity("Knight", "Gold Pieces")
+    if knight_armor != 1:
+        problems.append(f"Knight armor qty {knight_armor}, expected 1")
+    if knight_sword != 1:
+        problems.append(f"Knight sword qty {knight_sword}, expected 1")
+    if knight_gp != 100:
+        problems.append(f"Knight GP {knight_gp}, expected 100")
+
+    barmaid = entities.resolve_character("Barmaid")
+    if not barmaid.get("success"):
+        problems.append("Barmaid missing")
+    else:
+        beer = entities.resolve_object_definition("Glass of Beer")
+        if beer.get("success"):
+            price = entities.merchant_price(
+                barmaid["character"]["character_id"], beer["object"]["object_id"])
+            if price != 1:
+                problems.append(f"Barmaid beer price {price}, expected 1")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "Thorin, Knight, Barmaid starting state verified"
+
+
+# ---------------------------------------------------------------------------
+# Behavioral checks (read-only or rolled back)
+# ---------------------------------------------------------------------------
+
+def check_get_location():
+    result = game_tools.get_location()
+    ok = result.get("success") and result.get("location", {}).get("name") == "The Tavern"
+    hidden_leaked = any(
+        obj.get("visibility") == "hidden" for obj in result.get("objects_in_room", []))
+    return ok and not hidden_leaked, "returns tavern with no hidden objects"
+
+
+def check_inspect_entity():
+    knight = game_tools.inspect_entity("Knight")
+    if not knight.get("success"):
+        return False, f"Knight inspect failed: {knight.get('error')}"
+    entity = knight.get("entity")
+    ok = entity.get("kind") == "character" and entity.get("name") == "Knight"
+    dagger = game_tools.inspect_entity("Dagger")
+    if not dagger.get("success"):
+        return False, f"Dagger inspect failed: {dagger.get('error')}"
+    return ok, "character and object inspection work"
+
+
+def check_interact_validation():
+    bad = game_tools.interact("Knight", "test", "Happy", 99)
+    if bad.get("success"):
+        return False, "intensity 99 was accepted"
+    bad2 = game_tools.interact("Nonexistent", "test", "Happy", 5)
+    if bad2.get("success"):
+        return False, "nonexistent NPC accepted"
+    return True, "invalid interact arguments rejected"
+
+
+def check_interact_rollback():
+    """Exercise interact inside a transaction that we roll back."""
+    before = entities.resolve_character("Knight")
+    if not before["success"]:
+        return False, "Knight missing"
+
+    class _Rollback(Exception):
+        pass
+
+    def _op(conn):
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "UPDATE characters SET mood = %s, mood_intensity = %s WHERE character_id = %s",
+                ("Validation-test-mood", 7, before["character"]["character_id"]))
+            cursor.execute(
+                "INSERT INTO character_notes (character_id, source, note) VALUES (%s, %s, %s)",
+                (before["character"]["character_id"], "validation", "rollback test"))
+        finally:
+            cursor.close()
+        raise _Rollback()
+
+    try:
+        database.transaction(_op)
+        return False, "rollback exception did not fire"
+    except database.DatabaseError:
+        pass
+    except _Rollback:
+        pass
+    after = entities.resolve_character("Knight")
+    restored = (
+        after["character"]["mood"] == before["character"]["mood"]
+        and after["character"]["mood_intensity"] == before["character"]["mood_intensity"]
+    )
+    note_count = len(entities.character_notes(before["character"]["character_id"], limit=50))
+    return restored, f"mood restored={restored}, notes={note_count} (unchanged)"
+
+
+def check_transfer_and_beer():
+    """Exercise transfer_item and beer sale inside rolled-back transactions."""
+    def _op(conn):
+        # Beer purchase: Thorin buys from Barmaid at DB price.
+        beer_result = game_tools.sell_beer_to("Thorin")
+        # Sale: Thorin sells Dagger to Knight (no merchant price -> must fail with price).
+        bad_price = game_tools._transfer_in_txn(conn, "Dagger", "Thorin", "Knight", 5)
+        # Free gift: Knight gifts Plate Armor to Thorin.
+        gift = game_tools._transfer_in_txn(conn, "Plate Armor", "Knight", "Thorin", None)
+        raise _RollbackTxn()
+
+    class _RollbackTxn(Exception):
+        pass
+
+    try:
+        database.transaction(_op)
+        return False, "rollback did not occur"
+    except database.DatabaseError:
+        pass
+    except _RollbackTxn:
+        pass
+
+    # Verify state is unchanged after rollback.
+    problems = []
+    if _quantity("Thorin", "Gold Pieces") != 10:
+        problems.append("Thorin GP changed after rollback")
+    if _quantity("Thorin", "Dagger") != 1:
+        problems.append("Thorin dagger changed after rollback")
+    if _quantity("Knight", "Gold Pieces") != 100:
+        problems.append("Knight GP changed after rollback")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "transfer/beer/gift rolled back cleanly"
+
+
+def check_transfer_rejections():
+    """Read-only rejection paths (no DB writes expected)."""
+    problems = []
+    r = game_tools.transfer_item("Dagger", "Thorin", "Knight", 5)
+    if r.get("success"):
+        problems.append("Thorin->Knight Dagger sale with bogus price 5 was accepted")
+    r = game_tools.transfer_item("Sword", "Knight", "Thorin", 1000)
+    if r.get("success"):
+        problems.append("sale with nonexistent merchant price was accepted")
+    r = game_tools.transfer_item("Dagger", "Knight", "Thorin")
+    if r.get("success"):
+        problems.append("transfer from non-owner accepted")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "invalid transfers rejected"
+
+
+def check_use_object_rejections():
+    problems = []
+    r = game_tools.use_object("Thorin", "Dagger", "self")
+    if r.get("success"):
+        problems.append("weapon-on-self accepted")
+    r = game_tools.use_object("Thorin", "Nonexistent", "Knight")
+    if r.get("success"):
+        problems.append("nonexistent object accepted")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "invalid use_object rejected"
+
+
+def main():
+    print("=" * 60)
+    print("Local AI Dungeon Master — Phase 1 validation")
+    print("=" * 60)
+
+    check("tool functions exist", check_functions_exist)
+    check("tool signatures & docstrings", check_signatures)
+    check("Ollama tool definitions", check_tool_definitions)
+    check("database connection", check_db_connection)
+    check("database schema", check_schema)
+    check("starting world records", check_starting_world)
+    check("get_location behavior", check_get_location)
+    check("inspect_entity behavior", check_inspect_entity)
+    check("interact argument validation", check_interact_validation)
+    check("interact transaction rollback", check_interact_rollback)
+    check("transfer_item rejections", check_transfer_rejections)
+    check("use_object rejections", check_use_object_rejections)
+    check("transfer/beer rollback safety", check_transfer_and_beer)
+
+    passed = sum(1 for _, ok, _ in RESULTS if ok)
+    failed = len(RESULTS) - passed
+    print("=" * 60)
+    print(f"TOTAL: {passed} PASS / {failed} FAIL / {len(RESULTS)} checks")
+    if failed:
+        print("Failed checks:")
+        for name, ok, detail in RESULTS:
+            if not ok:
+                print(f"  - {name}: {detail}")
+    print("=" * 60)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

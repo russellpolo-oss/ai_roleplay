@@ -1,0 +1,513 @@
+"""The five LLM-facing game tools.
+
+These are the only functions the LLM may call (via tool_definitions.py).
+Each returns a structured dict: {'success': bool, ...data or 'error': str}.
+Raw SQL errors never escape; everything is translated to friendly messages.
+"""
+
+import entities
+from mechanics import use_object_on_target
+
+
+def get_location():
+    """Tool 1: Describe the active player's current location.
+
+    Returns location name/description, obvious objects in the room, characters
+    present with descriptions, personalities, moods and intensity, relevant
+    character notes, and obvious carried objects. Hidden and inspect-only
+    entities are never revealed.
+    """
+    resolved = entities.resolve_location()
+    if not resolved["success"]:
+        return resolved
+    location = resolved["location"]
+
+    room_objects = [
+        obj for obj in entities.objects_in_inventory(location["inventory_id"])
+        if obj["visibility"] == "obvious"
+    ]
+
+    characters = entities.characters_in_location(location["location_id"])
+    character_views = []
+    for char in characters:
+        carried = [
+            obj for obj in entities.objects_in_inventory(char["inventory_id"])
+            if obj["visibility"] == "obvious"
+        ]
+        character_views.append({
+            "name": char["name"],
+            "character_type": char["character_type"],
+            "description": char["description"],
+            "personality": char["personality"],
+            "mood": char["mood"],
+            "mood_intensity": char["mood_intensity"],
+            "hp_current": char["hp_current"],
+            "hp_max": char["hp_max"],
+            "status": char["status"],
+            "carried_objects": [
+                {
+                    "name": obj.get("custom_name") or obj["name"],
+                    "category": obj["category"],
+                    "quantity": obj["quantity"],
+                }
+                for obj in carried
+            ],
+            "recent_notes": entities.character_notes(char["character_id"], limit=5),
+        })
+
+    exits = entities.database.fetch_all(
+        "SELECT le.direction, l.name FROM location_exits le "
+        "JOIN locations l ON le.destination_location_id = l.location_id "
+        "WHERE le.source_location_id = %s",
+        (location["location_id"],),
+    )
+
+    return {
+        "success": True,
+        "location": {
+            "name": location["name"],
+            "description": location["description"],
+            "terrain": location["terrain"],
+        },
+        "objects_in_room": [
+            {
+                "name": obj.get("custom_name") or obj["name"],
+                "category": obj["category"],
+                "description": obj["description"],
+                "visibility": obj["visibility"],
+            }
+            for obj in room_objects
+        ],
+        "characters": character_views,
+        "exits": [{"direction": r[0], "destination": r[1]} for r in exits],
+    }
+
+
+def inspect_entity(entity):
+    """Tool 2: Inspect a named entity (object or character).
+
+    Resolves the name against the current location's characters, room inventory,
+    and character inventories. Returns ambiguity results when multiple
+    materially different entities match.
+    """
+    check = entities.validate_identifier(entity, "entity")
+    if not check["success"]:
+        return check
+
+    loc = entities.resolve_location()
+    if not loc["success"]:
+        return loc
+    location_id = loc["location"]["location_id"]
+
+    resolved = entities.resolve_entity_at_location(entity, location_id)
+    if not resolved["success"]:
+        return resolved
+
+    results = []
+    for candidate in resolved["matches"]:
+        if candidate["kind"] == "character":
+            char = candidate["entity"]
+            carried = entities.objects_in_inventory(char["inventory_id"])
+            results.append({
+                "kind": "character",
+                "name": char["name"],
+                "character_type": char["character_type"],
+                "description": char["description"],
+                "personality": char["personality"],
+                "mood": char["mood"],
+                "mood_intensity": char["mood_intensity"],
+                "hp_current": char["hp_current"],
+                "hp_max": char["hp_max"],
+                "status": char["status"],
+                "visible_equipment": [
+                    {
+                        "name": obj.get("custom_name") or obj["name"],
+                        "category": obj["category"],
+                        "quantity": obj["quantity"],
+                        "visibility": obj["visibility"],
+                    }
+                    for obj in carried
+                    if obj["visibility"] in ("obvious", "inspect")
+                ],
+                "recent_notes": entities.character_notes(char["character_id"], limit=5),
+            })
+        else:
+            obj = candidate["entity"]
+            results.append({
+                "kind": "object",
+                "name": obj.get("custom_name") or obj["name"],
+                "category": obj["category"],
+                "description": obj["description"],
+                "condition_value": obj["condition_value"],
+                "visibility": obj["visibility"],
+                "quantity": obj["quantity"],
+                "properties": obj["properties"],
+                "notes": obj["notes"],
+            })
+
+    if len(results) == 1:
+        return {"success": True, "entity": results[0]}
+    return {"success": True, "entities": results}
+
+
+def interact(npc_identifier, action, new_mood, new_mood_intensity):
+    """Tool 3: Roleplay social interaction with an NPC.
+
+    Appends the action to character_notes (MariaDB timestamp) and updates the
+    NPC's mood and intensity (1-10). Only touches subjective social state —
+    never HP, attributes, inventory, location, personality, or objects.
+    """
+    for check in (
+        entities.validate_identifier(npc_identifier, "npc_identifier"),
+        entities.validate_identifier(action, "action"),
+    ):
+        if not check["success"]:
+            return check
+    mood_check = entities.validate_mood_intensity(new_mood_intensity)
+    if not mood_check["success"]:
+        return mood_check
+    if not isinstance(new_mood, str) or not new_mood.strip():
+        return {"success": False, "error": "new_mood must be a non-empty string."}
+    if len(new_mood.strip()) > 150:
+        return {"success": False, "error": "new_mood is too long (max 150 chars)."}
+
+    loc = entities.resolve_location()
+    if not loc["success"]:
+        return loc
+
+    resolved = entities.resolve_character(npc_identifier)
+    if not resolved["success"]:
+        return resolved
+    npc = resolved["character"]
+
+    if npc["location_id"] != loc["location"]["location_id"]:
+        return {
+            "success": False,
+            "error": f"{npc['name']} is not in the current location.",
+        }
+
+    def _update(conn):
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT character_id FROM characters WHERE character_id = %s FOR UPDATE",
+                (npc["character_id"],),
+            )
+            cursor.execute(
+                "UPDATE characters SET mood = %s, mood_intensity = %s "
+                "WHERE character_id = %s",
+                (new_mood.strip(), new_mood_intensity, npc["character_id"]),
+            )
+            cursor.execute(
+                "INSERT INTO character_notes (character_id, source, note) "
+                "VALUES (%s, %s, %s)",
+                (npc["character_id"], "interact", action.strip()),
+            )
+        finally:
+            cursor.close()
+        return {
+            "success": True,
+            "npc": npc["name"],
+            "mood": new_mood.strip(),
+            "mood_intensity": new_mood_intensity,
+            "message": f"{npc['name']} is now {new_mood.strip()} (intensity {new_mood_intensity}).",
+        }
+
+    try:
+        return entities.database.transaction(_update)
+    except entities.database.DatabaseError as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def use_object(character, object, target):
+    """Tool 4: Use an object a character owns, on a target.
+
+    Python (not the LLM) determines the mechanical effect from the object's
+    category and properties. Returns a clear explanation for unsupported uses.
+    """
+    return use_object_on_target(character, object, target)
+
+
+def transfer_item(object, source, destination, price=None):
+    """Tool 5: Move a physical object between inventories.
+
+    Supports free transfers, gifts, looting, and paid sales. Paid sales must
+    match the seller's merchant_prices entry; the buyer's funds are validated;
+    payment moves to the seller. The whole operation runs in one transaction
+    with row locks; any failure rolls everything back.
+    """
+    for check in (
+        entities.validate_identifier(object, "object"),
+        entities.validate_identifier(source, "source"),
+        entities.validate_identifier(destination, "destination"),
+    ):
+        if not check["success"]:
+            return check
+    if price is not None and (not isinstance(price, int) or isinstance(price, bool) or price < 0):
+        return {"success": False, "error": "price must be a non-negative integer or None."}
+
+    try:
+        return entities.database.transaction(
+            lambda conn: _transfer_in_txn(conn, object, source, destination, price))
+    except entities.database.DatabaseError as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
+    obj_resolved = entities.resolve_object_definition(object_name)
+    if not obj_resolved["success"]:
+        return obj_resolved
+    obj = obj_resolved["object"]
+
+    src_resolved = entities.resolve_character(source_name)
+    if not src_resolved["success"]:
+        return src_resolved
+    source = src_resolved["character"]
+
+    dst_resolved = entities.resolve_character(destination_name)
+    if not dst_resolved["success"]:
+        return dst_resolved
+    destination = dst_resolved["character"]
+
+    if source["character_id"] == destination["character_id"]:
+        return {"success": False, "error": "Source and destination are the same character."}
+
+    buyer_currency_id = entities.resolve_currency_instance_id(None, conn=conn)
+
+    cursor = conn.cursor()
+    try:
+        # Lock both inventory rows to serialize concurrent transfers.
+        cursor.execute(
+            "SELECT inventory_id FROM inventories WHERE inventory_id IN (%s, %s) FOR UPDATE",
+            (source["inventory_id"], destination["inventory_id"]),
+        )
+
+        source_qty = entities.get_quantity(source["inventory_id"], obj["object_id"], conn=conn)
+        if source_qty < 1:
+            return {"success": False, "error": f"{source['name']} does not have '{object_name}'."}
+
+        # Validate sale price against merchant_prices when a price is given.
+        if price is not None:
+            expected = entities.merchant_price(source["character_id"], obj["object_id"], conn=conn)
+            if expected is None:
+                return {
+                    "success": False,
+                    "error": f"{source['name']} does not sell '{object_name}'; a price cannot be charged.",
+                }
+            if price != expected:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Price mismatch: {source['name']} sells '{object_name}' for "
+                        f"{expected} GP, not {price} GP."
+                    ),
+                }
+            buyer_qty = entities.get_quantity(
+                destination["inventory_id"], buyer_currency_id, conn=conn)
+            if buyer_qty < price:
+                return {
+                    "success": False,
+                    "error": (
+                        f"{destination['name']} cannot afford '{object_name}': "
+                        f"has {buyer_qty} GP, price is {price} GP."
+                    ),
+                }
+
+        # --- Move the physical instance ---
+        cursor.execute(
+            "SELECT instance_id FROM object_instances WHERE object_id = %s LIMIT 1",
+            (obj["object_id"],),
+        )
+        row = cursor.fetchone()
+        instance_id = row[0] if row else None
+        if instance_id is None:
+            cursor.execute(
+                "INSERT INTO object_instances (object_id, condition_value, visibility) "
+                "VALUES (%s, 100, 'obvious')",
+                (obj["object_id"],),
+            )
+            instance_id = cursor.lastrowid
+
+        dest_qty = entities.get_quantity(destination["inventory_id"], obj["object_id"], conn=conn)
+        _set_quantity(cursor, destination["inventory_id"], instance_id, dest_qty + source_qty)
+        _decrement_quantity(cursor, source["inventory_id"], instance_id)
+
+        # --- Move payment for paid sales ---
+        payment_moved = 0
+        if price is not None and price > 0:
+            buyer_qty = entities.get_quantity(
+                destination["inventory_id"], buyer_currency_id, conn=conn)
+            new_buyer_qty = max(0, buyer_qty - price)
+            _set_quantity(cursor, destination["inventory_id"],
+                          _currency_instance(cursor, buyer_currency_id), new_buyer_qty)
+
+            seller_qty = entities.get_quantity(source["inventory_id"], buyer_currency_id, conn=conn)
+            _set_quantity(cursor, source["inventory_id"],
+                          _currency_instance(cursor, buyer_currency_id), seller_qty + price)
+            payment_moved = price
+    finally:
+        cursor.close()
+
+    result = {
+        "success": True,
+        "object": obj["name"],
+        "from": source["name"],
+        "to": destination["name"],
+        "quantity_moved": source_qty,
+        "payment_gp": payment_moved,
+    }
+    if payment_moved:
+        result["message"] = (
+            f"{destination['name']} paid {payment_moved} GP to {source['name']} "
+            f"for {source_qty} x {obj['name']}."
+        )
+    else:
+        result["message"] = (
+            f"Transferred {source_qty} x {obj['name']} from {source['name']} to {destination['name']}."
+        )
+    return result
+
+
+def _currency_instance(cursor, object_id):
+    """Get the instance row id for the currency object definition."""
+    cursor.execute(
+        "SELECT instance_id FROM object_instances WHERE object_id = %s LIMIT 1",
+        (object_id,),
+    )
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
+def _set_quantity(cursor, inventory_id, instance_id, quantity):
+    if quantity <= 0:
+        cursor.execute(
+            "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s",
+            (inventory_id, instance_id),
+        )
+        return
+    cursor.execute(
+        "SELECT quantity FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s FOR UPDATE",
+        (inventory_id, instance_id),
+    )
+    if cursor.fetchone():
+        cursor.execute(
+            "UPDATE inventory_contents SET quantity = %s WHERE inventory_id = %s AND instance_id = %s",
+            (quantity, inventory_id, instance_id),
+        )
+    else:
+        cursor.execute(
+            "INSERT INTO inventory_contents (inventory_id, instance_id, quantity) VALUES (%s, %s, %s)",
+            (inventory_id, instance_id, quantity),
+        )
+
+
+def _decrement_quantity(cursor, inventory_id, instance_id):
+    cursor.execute(
+        "SELECT quantity FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s FOR UPDATE",
+        (inventory_id, instance_id),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return
+    if row[0] <= 1:
+        cursor.execute(
+            "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s",
+            (inventory_id, instance_id),
+        )
+    else:
+        cursor.execute(
+            "UPDATE inventory_contents SET quantity = %s WHERE inventory_id = %s AND instance_id = %s",
+            (row[0] - 1, inventory_id, instance_id),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Internal helper: beer generation (NOT an LLM-facing tool)
+# ---------------------------------------------------------------------------
+
+def sell_beer_to(buyer_name):
+    """Internal helper used when the Barmaid sells a Glass of Beer.
+
+    In ONE transaction: resolve the existing Glass of Beer object definition,
+    ensure an instance exists in the Barmaid's inventory, transfer it to the
+    buyer, and move payment read from merchant_prices. Nothing is created or
+    transferred if the buyer cannot afford it.
+    """
+    def _txn(conn):
+        cursor = conn.cursor()
+        try:
+            seller_resolved = entities.resolve_character("Barmaid")
+            if not seller_resolved["success"]:
+                return seller_resolved
+            seller = seller_resolved["character"]
+
+            beer_resolved = entities.resolve_object_definition("Glass of Beer")
+            if not beer_resolved["success"]:
+                return beer_resolved
+            beer = beer_resolved["object"]
+
+            price = entities.merchant_price(seller["character_id"], beer["object_id"], conn=conn)
+            if price is None:
+                return {"success": False, "error": "The Barmaid does not sell Glass of Beer."}
+
+            buyer_resolved = entities.resolve_character(buyer_name)
+            if not buyer_resolved["success"]:
+                return buyer_resolved
+            buyer = buyer_resolved["character"]
+
+            buyer_currency_id = entities.resolve_currency_instance_id(None, conn=conn)
+            buyer_qty = entities.get_quantity(buyer["inventory_id"], buyer_currency_id, conn=conn)
+            if buyer_qty < price:
+                return {
+                    "success": False,
+                    "error": f"{buyer['name']} cannot afford the beer: has {buyer_qty} GP, price is {price} GP.",
+                }
+
+            cursor.execute(
+                "SELECT inventory_id FROM inventories WHERE inventory_id IN (%s, %s) FOR UPDATE",
+                (seller["inventory_id"], buyer["inventory_id"]),
+            )
+
+            cursor.execute(
+                "SELECT instance_id FROM object_instances WHERE object_id = %s LIMIT 1",
+                (beer["object_id"],),
+            )
+            row = cursor.fetchone()
+            instance_id = row[0] if row else None
+            if instance_id is None:
+                cursor.execute(
+                    "INSERT INTO object_instances (object_id, condition_value, visibility) "
+                    "VALUES (%s, 100, 'obvious')",
+                    (beer["object_id"],),
+                )
+                instance_id = cursor.lastrowid
+
+            # Add to the Barmaid's inventory (if not already there), then move to buyer.
+            barmaid_qty = entities.get_quantity(
+                seller["inventory_id"], beer["object_id"], conn=conn)
+            _set_quantity(cursor, seller["inventory_id"], instance_id, barmaid_qty + 1)
+            buyer_qty_after = entities.get_quantity(
+                buyer["inventory_id"], beer["object_id"], conn=conn)
+            _set_quantity(cursor, buyer["inventory_id"], instance_id, buyer_qty_after + 1)
+            _decrement_quantity(cursor, seller["inventory_id"], instance_id)
+
+            # Move payment: buyer loses price, Barmaid gains price.
+            _set_quantity(cursor, buyer["inventory_id"],
+                          _currency_instance(cursor, buyer_currency_id),
+                          max(0, entities.get_quantity(buyer["inventory_id"], buyer_currency_id, conn=conn) - price))
+            _set_quantity(cursor, seller["inventory_id"],
+                          _currency_instance(cursor, buyer_currency_id),
+                          entities.get_quantity(seller["inventory_id"], buyer_currency_id, conn=conn) + price)
+        finally:
+            cursor.close()
+
+        return {
+            "success": True,
+            "message": f"{buyer_name} bought a Glass of Beer from the Barmaid for {price} GP.",
+            "price_gp": price,
+        }
+
+    try:
+        return entities.database.transaction(_txn)
+    except entities.database.DatabaseError as exc:
+        return {"success": False, "error": str(exc)}
