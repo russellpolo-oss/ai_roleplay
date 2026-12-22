@@ -1,0 +1,59 @@
+Development roadmap
+1. Phase 1 — Basic playable environment Initial POC
+   
+   
+    ✅Establish the database and prove that the LLM can interact with a small, manually constructed world.
+   
+   Database
+    ✅- Create the initial database structure.
+    ✅- Populate manually with object definitions and instances.
+    ✅- Create one map/location record.
+    ✅- Create a player character and an NPC in that location.
+    ✅- Give both characters inventories.
+    ✅- Populate the room with some objects and loot.
+   Functions
+    ✅- get_location() — examine the room and see what's obvious.
+    ✅- inspect_entity() — examine an object or character more closely.
+    ✅- interact() — talk to and interact with the NPC.
+    ✅- use_object() — use an object on a target, including attacking the NPC.
+    ✅- transfer_item() — move objects between inventories, including taking loot from the NPC.
+
+
+   What we're proving: The LLM can observe a world, understand its contents, interact with an NPC, fight, and manipulate objects while Python and MariaDB maintain the actual game state.
+2. Phase 2 — Movement and exploration
+   
+   Expand the existing world to multiple connected locations.
+   - Populate additional map records and exits.
+   - Implement move_character().
+   - Allow the player to explore connected rooms.
+   - Ensure room inventories and occupants update correctly as characters move.
+   What we're proving: The same architecture works across a world rather than a single room.
+3. Phase 3 — AI world-building assistant
+   
+   Build a separate AI facility that can populate the database.
+   - Create object classes.
+   - Create individual object instances.
+   - Create locations.
+   - Populate locations with objects and characters.
+   - Validate new content before inserting it into the world.
+   What we're proving: AI can assist in constructing a world without requiring us to manually enter every record.
+4. Phase 4 — Autonomous world expansion
+   
+   Give the AI the ability to expand the world as the player explores.
+   - Generate new locations when appropriate.
+   - Populate newly created locations.
+   - Create NPCs, objects, encounters and stories.
+   - Maintain continuity with existing world history.
+   - Avoid contradictions and duplicate content.
+   What we're proving: The world can grow dynamically rather than being entirely predefined.
+5. Phase 5+ — Specialized mechanics
+   
+   Add complexity as the game requires it.
+   - NPCs moving between rooms according to schedules.
+   - Keys, locks and locked containers.
+   - NPCs joining the player's party.
+   - Group combat.
+   - Spells and magical attacks.
+   - More sophisticated combat mechanics.
+   - Searching, hidden objects and discovery mechanics.
+   - Special NPC behaviors and scripted events.
