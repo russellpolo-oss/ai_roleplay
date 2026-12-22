@@ -1,7 +1,7 @@
 """Ollama-compatible function-calling tool definitions.
 
-Exactly five LLM-facing tools. Definitions are kept separate from the
-implementation in game_tools.py.
+Six LLM-facing tools. Definitions are kept separate from the implementation
+in game_tools.py / mechanics.py.
 """
 
 TOOL_DEFINITIONS = [
@@ -95,8 +95,10 @@ TOOL_DEFINITIONS = [
             "description": (
                 "Use an object owned by a character, on a target ('self' allowed). "
                 "Python calculates all mechanical effects (damage, healing, "
-                "consumption) from the object's category and properties. Unsupported "
-                "uses return a clear explanation."
+                "consumption) from the object's category and properties. Attacking "
+                "another character with a weapon (or with 'fists' for an unarmed "
+                "attack — no item needed) opens turn-based combat; use the combat "
+                "tool afterwards. Unsupported uses return a clear explanation."
             ),
             "parameters": {
                 "type": "object",
@@ -124,9 +126,11 @@ TOOL_DEFINITIONS = [
             "name": "transfer_item",
             "description": (
                 "Move a physical object between inventories (gift, loot, sale, or "
-                "free transfer). Paid sales must match the seller's merchant price; "
-                "buyer funds are validated and payment moves to the seller. Runs in "
-                "one database transaction."
+                "free transfer). Omit price for free transfers and looting (no price "
+                "check). When price is given it must match the seller's merchant "
+                "price; buyer funds are validated and payment moves to the seller. A "
+                "character can only carry ONE piece of armor: existing armor must be "
+                "transferred away first. Runs in one database transaction."
             ),
             "parameters": {
                 "type": "object",
@@ -145,7 +149,7 @@ TOOL_DEFINITIONS = [
                     },
                     "price": {
                         "type": "integer",
-                        "description": "Optional sale price in gold pieces. Must match the seller's merchant price.",
+                        "description": "Optional sale price in gold pieces. Omit for free transfers/looting; when given, must match the seller's merchant price.",
                         "minimum": 0,
                     },
                 },
@@ -153,11 +157,43 @@ TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "combat",
+            "description": (
+                "Track turn-based combat in the current location. A weapon attack "
+                "(or an unarmed 'fists' attack) via use_object opens combat and the "
+                "defender acts first. Call with action='next_turn' to resolve the "
+                "character whose turn it is (they attack; damage is computed by the "
+                "system) and receive whose turn it is now. Call with "
+                "action='surrender'/'flee' plus a character name to end the fight, "
+                "or action='end' for a draw. Combat also ends automatically when a "
+                "combatant is knocked out. A battle summary is saved to the "
+                "combatants' notes when it ends."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "One of: 'next_turn' (resolve the current character's turn), 'surrender', 'flee', 'end'.",
+                        "enum": ["next_turn", "surrender", "flee", "end"],
+                    },
+                    "character": {
+                        "type": "string",
+                        "description": "Character name. Required for action='surrender' or 'flee'; ignored otherwise.",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
 def get_tool_definitions() -> list:
-    """Return a copy of the five tool definitions for the Ollama chat API."""
+    """Return a copy of the six tool definitions for the Ollama chat API."""
     return [dict(t) for t in TOOL_DEFINITIONS]
 
 
@@ -171,5 +207,6 @@ def get_tool_function(name):
         "interact": game_tools.interact,
         "use_object": game_tools.use_object,
         "transfer_item": game_tools.transfer_item,
+        "combat": game_tools.combat,
     }
     return functions.get(name)

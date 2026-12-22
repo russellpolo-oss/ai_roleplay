@@ -10,7 +10,8 @@
 -- so ids are deterministic in both databases:
 --   location 1: The Tavern
 --   inventory 1: Tavern Inventory, 2: Thorin, 3: Knight, 4: Barmaid
---   objects 1-5: Sword, Plate Armor, Dagger, Gold Pieces, Glass of Beer
+--   objects 1-7: Sword, Plate Armor, Dagger, Gold Pieces, Glass of Beer,
+--                Empty Glass, Leather Armor
 --   characters 1: Thorin, 2: Knight, 3: Barmaid
 --
 -- The Barmaid's beer instance carries the game-rule attribute
@@ -18,6 +19,11 @@
 -- It is the rule template that tells transfer_item "beer bought from the
 -- Barmaid is generated fresh for the buyer". Generated instances carry no flag,
 -- so gifting a purchased beer is an ordinary move.
+--
+-- Glass of Beer is a consumable with property {"becomes": "Empty Glass"}:
+-- drinking it transforms the instance into an Empty Glass the drinker carries.
+-- Leather Armor gives Thorin a second armor piece so the one-armor-at-a-time
+-- rule can be tested (he must give one up before taking another).
 
 START TRANSACTION;
 
@@ -54,26 +60,29 @@ INSERT INTO inventories (inventory_id, name) VALUES
 --    stay clean: game-rule attributes like generate_on_sale live on the
 --    INSTANCE that the Barmaid holds (step 5), not on the definition.
 INSERT INTO objects (object_id, name, category, description, weight, value, properties) VALUES
-  (1, 'Sword',        'weapon',    'A well-made steel sword.',            3.0,  10, '{}'),
-  (2, 'Plate Armor',  'armor',     'Heavy but dependable plate armor.',  20.0,  50, '{}'),
-  (3, 'Dagger',       'weapon',    'A simple iron dagger.',               1.0,   2, '{}'),
-  (4, 'Gold Pieces',  'currency',  'Standard coin of the realm.',         0.0,   1, '{}'),
-  (5, 'Glass of Beer','consumable','A frothy mug of local beer.',         1.0,   1, '{"consumable": true}');
+  (1, 'Sword',        'weapon',    'A well-made steel sword.',              3.0,  10, '{}'),
+  (2, 'Plate Armor',  'armor',     'Heavy but dependable plate armor.',    20.0,  50, '{}'),
+  (3, 'Dagger',       'weapon',    'A simple iron dagger.',                 1.0,   2, '{}'),
+  (4, 'Gold Pieces',  'currency',  'Standard coin of the realm.',           0.0,   1, '{}'),
+  (5, 'Glass of Beer','consumable','A frothy mug of local beer.',           1.0,   1, '{"consumable": true, "becomes": "Empty Glass"}'),
+  (6, 'Empty Glass',  'container', 'An emptied mug — the ghost of a good beer.', 0.5, 0, '{}'),
+  (7, 'Leather Armor', 'armor',    'Boiled leather jerkin, worn by Thorin.', 8.0,  15, '{}');
 
 -- 4. Characters
 INSERT INTO characters
   (character_id, name, character_type, description, personality,
-   location_id, inventory_id) VALUES
+   location_id, inventory_id, strength, dexterity, hp_current, hp_max) VALUES
   (1, 'Thorin',  'player', 'A burly adventurer with a taste for tavern company.',
-      'Boisterous, friendly',    1, 2),
+      'Boisterous, friendly',    1, 2, 10, 10, 40, 40),
   (2, 'Knight',  'npc',    'An armored knight brooding in the corner.',
-      'Grumpy, guarded',         1, 3),
+      'Grumpy, guarded',         1, 3, 10, 10, 40, 40),
   (3, 'Barmaid', 'npc',    'A quick-witted barmaid who never spills a drop.',
-      'Charming, sharp-tongued', 1, 4);
+      'Charming, sharp-tongued', 1, 4, 10, 10, 10, 10);
 
 -- 5. Starting stacks. One object_instances row per stack, so instance ids
 --    are deterministic: 1 Gold Pieces (Thorin), 2 Gold Pieces (Knight),
---    3 Dagger, 4 Sword, 5 Plate Armor, 6 Beer (bar stock).
+--    3 Dagger, 4 Sword, 5 Plate Armor, 6 Beer (bar stock),
+--    7 Leather Armor (Thorin).
 --    The Barmaid's beer instance (#6) carries the game-rule attribute
 --    "generate_on_sale,non-transferable" in properties_override. That is the
 --    ONLY flagged copy: transfer_item generates fresh, unflagged instances for
@@ -84,11 +93,13 @@ INSERT INTO object_instances (instance_id, object_id, properties_override) VALUE
   (3, 3, NULL),  -- Dagger
   (4, 1, NULL),  -- Sword
   (5, 2, NULL),  -- Plate Armor
-  (6, 5, '{"flags": "generate_on_sale,non-transferable"}');  -- Beer (bar stock)
+  (6, 5, '{"flags": "generate_on_sale,non-transferable"}'),  -- Beer (bar stock)
+  (7, 7, NULL);  -- Leather Armor (Thorin)
 
 INSERT INTO inventory_contents (inventory_id, instance_id, quantity) VALUES
   (2, 1, 10),   -- Thorin: 10 GP
   (2, 3, 1),    -- Thorin: 1 Dagger
+  (2, 7, 1),    -- Thorin: 1 Leather Armor
   (3, 2, 100),  -- Knight: 100 GP
   (3, 4, 1),    -- Knight: 1 Sword
   (3, 5, 1),    -- Knight: 1 Plate Armor

@@ -320,7 +320,7 @@ def resolve_inventory(name, conn=None):
 
 def resolve_currency_instance_id(character_id, conn=None):
     """Resolve the Gold Pieces object definition id (for currency handling)."""
-    query = "SELECT object_id FROM objects WHERE category = %s AND name = %s"
+    query = "SELECT object_id FROM objects WHERE LOWER(category) = LOWER(%s) AND name = %s"
     params = (CURRENCY_CATEGORY, CURRENCY_NAME)
     if conn is None:
         row = database.fetch_one(query, params)
@@ -328,6 +328,19 @@ def resolve_currency_instance_id(character_id, conn=None):
         rows = _fetch(conn, query, params)
         row = rows[0] if rows else None
     return row[0] if row else None
+
+
+def count_category(conn, inventory_id, category):
+    """Number of distinct object definitions with the given category held in
+    an inventory (quantity summed). Used for the one-armor-at-a-time rule."""
+    query = (
+        "SELECT COUNT(*) FROM inventory_contents ic "
+        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
+        "JOIN objects o ON oi.object_id = o.object_id "
+        "WHERE ic.inventory_id = %s AND ic.quantity > 0 AND LOWER(o.category) = LOWER(%s)"
+    )
+    rows = _fetch(conn, query, (inventory_id, category.lower()))
+    return rows[0][0] if rows else 0
 
 
 def get_quantity(inventory_id, object_id, conn=None):

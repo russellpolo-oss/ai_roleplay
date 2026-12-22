@@ -1,4 +1,4 @@
-"""The five LLM-facing game tools.
+"""The six LLM-facing game tools.
 
 These are the only functions the LLM may call (via tool_definitions.py).
 Each returns a structured dict: {'success': bool, ...data or 'error': str}.
@@ -8,6 +8,7 @@ Raw SQL errors never escape; everything is translated to friendly messages.
 import database
 import entities
 from mechanics import use_object_on_target
+import mechanics
 
 
 def get_location():
@@ -299,16 +300,24 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
             return {"success": False, "error": f"{source['name']} does not have '{object_name}'."}
 
         # generate_on_sale copies (the Barmaid's flagged beer instance) are
-        # NEVER moved: each purchase generates a fresh instance for the buyer.
-        if generates_on_sale:
+        # NEVER moved. A transfer with an explicit price is a purchase: the
+        # seller must have a merchant price and the buyer must be able to
+        # afford it. A transfer WITHOUT a price is a free hand-off (looting a
+        # corpse, gifting) and needs no merchant check at all.
+        generates_on_sale = entities.instance_has_flag(
+            conn, source["inventory_id"], obj["object_id"], "generate_on_sale")
+
+        source_qty = entities.get_quantity(source["inventory_id"], obj["object_id"], conn=conn)
+        if source_qty < 1 and not generates_on_sale:
+            return {"success": False, "error": f"{source['name']} does not have '{object_name}'."}
+
+        if generates_on_sale and price is not None:
             expected = entities.merchant_price(source["character_id"], obj["object_id"], conn=conn)
             if expected is None:
                 return {
                     "success": False,
                     "error": f"{source['name']} does not sell '{object_name}'; a price cannot be charged.",
                 }
-            if price is None:
-                price = expected
             if price != expected:
                 return {
                     "success": False,
@@ -342,6 +351,22 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
                     f"{source['name']} for {price} GP. A fresh instance was generated."
                 ),
             }
+
+        # One piece of armor at a time: the destination must drop whatever
+        # armor it holds before taking new armor. Applies to ALL transfers of
+        # an armor piece (gift, loot, or purchase), not just free hand-offs.
+        category = (obj.get("category") or "").lower()
+        if category == "armor":
+            dest_armor = entities.count_category(
+                conn, destination["inventory_id"], "armor")
+            if dest_armor:
+                return {
+                    "success": False,
+                    "error": (
+                        f"{destination['name']} is already wearing armor and can carry only "
+                        "one piece at a time. Drop the current armor first, then take this one."
+                    ),
+                }
 
         # Validate sale price against merchant_prices when a price is given.
         if price is not None:
@@ -589,3 +614,35 @@ def sell_beer_to(buyer_name):
         return {"success": False, "error": "The Barmaid cannot buy her own beer."}
 
     return transfer_item("Glass of Beer", "Barmaid", buyer_name, price=1)
+
+
+# ---------------------------------------------------------------------------
+# Tool 6: combat (turn-based fight tracking)
+# ---------------------------------------------------------------------------
+
+def combat(action, character=None):
+    """Tool 6: Track whose turn it is in the current location's fight.
+
+    action='next_turn' resolves the acting character's move (they attack;
+    hit/damage are computed by the system) and returns whose turn it is now.
+    action='surrender'/'flee' with a character name ends the fight.
+    action='end' closes the fight as a draw. A battle summary is written to
+    both combatants' notes when the fight ends.
+    """
+    if not isinstance(action, str) or not action.strip():
+        return {"success": False, "error": "action must be a non-empty string."}
+    action = action.strip().lower()
+
+    if action == "next_turn":
+        return mechanics.combat_turn()
+    if action in ("surrender", "flee", mechanics.SURRENDERED, mechanics.FLEES):
+        if not character:
+            return {"success": False,
+                    "error": f"action='{action}' requires the character name."}
+        if action in ("surrender", mechanics.SURRENDERED):
+            return mechanics.combat_surrender(character)
+        return mechanics.combat_flee(character)
+    if action == "end":
+        return mechanics.combat_end()
+    return {"success": False,
+            "error": "Unknown combat action. Use 'next_turn', 'surrender', 'flee', or 'end'."}

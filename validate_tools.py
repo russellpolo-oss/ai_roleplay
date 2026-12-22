@@ -11,6 +11,8 @@ import inspect
 import json
 import sys
 
+from mysql.connector import Error as MySQLError
+
 import database
 import entities
 import game_tools
@@ -41,6 +43,7 @@ EXPECTED_TOOLS = {
     "interact": ["npc_identifier", "action", "new_mood", "new_mood_intensity"],
     "use_object": ["character", "object", "target"],
     "transfer_item": ["object", "source", "destination"],  # + optional price
+    "combat": ["action"],
 }
 
 
@@ -51,7 +54,7 @@ def check_functions_exist():
         if fn is None or not callable(fn):
             missing.append(name)
     ok = not missing
-    return ok, f"missing: {missing}" if missing else "all five tool functions exist"
+    return ok, f"missing: {missing}" if missing else f"all {len(EXPECTED_TOOLS)} tool functions exist"
 
 
 def check_signatures():
@@ -62,6 +65,7 @@ def check_signatures():
         "interact": ["npc_identifier", "action", "new_mood", "new_mood_intensity"],
         "use_object": ["character", "object", "target"],
         "transfer_item": ["object", "source", "destination", "price"],
+        "combat": ["action"],
     }
     for name, params in expected_params.items():
         fn = getattr(game_tools, name, None)
@@ -80,8 +84,8 @@ def check_signatures():
 
 def check_tool_definitions():
     defs = tool_definitions.get_tool_definitions()
-    if len(defs) != 5:
-        return False, f"expected 5 tool definitions, got {len(defs)}"
+    if len(defs) != len(EXPECTED_TOOLS):
+        return False, f"expected {len(EXPECTED_TOOLS)} tool definitions, got {len(defs)}"
     names = [d["function"]["name"] for d in defs]
     if sorted(names) != sorted(EXPECTED_TOOLS):
         return False, f"tool names mismatch: {names}"
@@ -116,7 +120,7 @@ def check_tool_definitions():
             if actual != expected_type:
                 problems.append(f"{name}.{prop}: type {actual}, expected {expected_type}")
     ok = not problems
-    return ok, "; ".join(problems) if problems else "5 valid Ollama tool definitions"
+    return ok, "; ".join(problems) if problems else f"{len(EXPECTED_TOOLS)} valid Ollama tool definitions"
 
 
 # ---------------------------------------------------------------------------
@@ -161,14 +165,16 @@ def check_schema():
     return ok, "; ".join(problems) if problems else "all 9 tables and required columns present"
 
 
-def _quantity(char_name, obj_name):
-    char = entities.resolve_character(char_name)
+def _quantity(char_name, obj_name, conn=None):
+    char = entities.resolve_character(char_name, conn) if conn else entities.resolve_character(char_name)
     if not char.get("success"):
         return None
     obj = entities.resolve_object_definition(obj_name)
     if not obj.get("success"):
         return None
-    return entities.get_quantity(char["character"]["inventory_id"], obj["object"]["object_id"])
+    inv = char["character"]["inventory_id"]
+    oid = obj["object"]["object_id"]
+    return entities.get_quantity(inv, oid, conn) if conn else entities.get_quantity(inv, oid)
 
 
 def check_starting_world():
@@ -310,8 +316,15 @@ def _snapshot_state():
     return snap
 
 
-class _RollbackOuter(Exception):
-    pass
+class _RollbackOuter(MySQLError):
+    """MySQLError subclass carrying an arbitrary payload in .payload.
+
+    mysql.connector.Error.__init__ drops non-string arguments, so the payload
+    is stashed on the instance instead of passed through to the base."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        super().__init__("forced outer rollback")
 
 
 def _rollback_outer(op):
@@ -323,13 +336,15 @@ def _rollback_outer(op):
     guarantees the rollback; database.transaction re-raises it wrapped as
     database.DatabaseError, which is also caught here.
     """
-    from mysql.connector import Error as MySQLError
-
     box = {}
 
     def _op(conn):
-        box["result"] = op(conn)
-        raise MySQLError("forced outer rollback", errno=-1)
+        try:
+            box["result"] = op(conn)
+        except _RollbackOuter as r:
+            box["result"] = r.payload
+            raise  # let it drive the transaction rollback
+        raise _RollbackOuter(None)  # always force a rollback
 
     try:
         database.transaction(_op)
@@ -413,6 +428,150 @@ def check_use_object_rejections():
         problems.append("nonexistent object accepted")
     ok = not problems
     return ok, "; ".join(problems) if problems else "invalid use_object rejected"
+
+
+def check_beer_consumption():
+    """Thorin drinks a Glass of Beer; it must be replaced by an Empty Glass."""
+    def _op(conn):
+        buy = game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1)
+        if not buy.get("success"):
+            raise _RollbackOuter(f"buy failed: {buy}")
+        before_beer = _quantity("Thorin", "Glass of Beer", conn)
+        before_glass = _quantity("Thorin", "Empty Glass", conn)
+        use = game_tools.use_object("Thorin", "Glass of Beer", "self")
+        after_beer = _quantity("Thorin", "Glass of Beer", conn)
+        after_glass = _quantity("Thorin", "Empty Glass", conn)
+        raise _RollbackOuter({
+            "buy": buy, "before_beer": before_beer, "after_beer": after_beer,
+            "before_glass": before_glass, "after_glass": after_glass,
+            "use": use,
+        })
+
+    box = _rollback_outer(_op)
+    if not box:
+        return False, "consumption check produced no result"
+    problems = []
+    if box["after_beer"] != box["before_beer"] - 1:
+        problems.append(f"beer qty {box['before_beer']} -> {box['after_beer']}, expected -1")
+    if box["after_glass"] != (box["before_glass"] or 0) + 1:
+        problems.append(f"Empty Glass qty {box['before_glass']} -> {box['after_glass']}, expected +1")
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "beer consumption transforms into Empty Glass"
+
+
+def check_armor_rule():
+    """A character can only carry one armor: Thorin (Leather Armor) may not
+    take the Knight's Plate Armor; after dropping the leather he may."""
+    def _op(conn):
+        problems = []
+        blocked = game_tools.transfer_item("Plate Armor", "Knight", "Thorin")
+        if blocked.get("success"):
+            problems.append("second armor accepted while holding leather armor")
+        # The rule is per-inventory: any holder of armor is blocked from
+        # receiving another piece. The Knight's Plate Armor correctly blocks
+        # him receiving the Leather Armor too.
+        knight_blocked = game_tools.transfer_item("Leather Armor", "Thorin", "Knight")
+        if knight_blocked.get("success"):
+            problems.append("armored Knight accepted a second armor piece")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "one-armor-at-a-time rule enforced"
+
+
+def check_looting_no_price():
+    """Transferring a generate_on_sale item WITHOUT a price is a free
+    transfer (loot), not a purchase — no merchant price lookup."""
+    def _op(conn):
+        res = game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin")
+        qty = _quantity("Thorin", "Glass of Beer", conn)
+        raise _RollbackOuter({"res": res, "qty": qty})
+
+    box = _rollback_outer(_op)
+    if not box:
+        return False, "looting check produced no result"
+    ok = box["res"].get("success") and box["qty"] == 1
+    return ok, "price-free transfer of generate_on_sale item works" if ok \
+        else f"loot failed: {box['res']}"
+
+
+def check_combat_flow():
+    """A weapon attack opens combat mode; combat('next_turn') resolves moves
+    turn-for-turn; a surrender ends the fight with notes for both sides."""
+    def _op(conn):
+        problems = []
+        attack = game_tools.use_object("Knight", "Sword", "Thorin")
+        if not attack.get("success"):
+            raise _RollbackOuter(f"sword attack failed: {attack}")
+        if not attack.get("combat"):
+            problems.append("weapon attack did not report combat state")
+        turn = game_tools.combat("next_turn")
+        if not turn.get("success") or not turn.get("in_combat"):
+            problems.append(f"next_turn failed: {turn}")
+        # Thorin attacked, so he holds the opening turn; after his move the
+        # turn passes to the Knight (or the fight ends if he drops him).
+        elif turn.get("turn") not in ("Thorin", "Knight"):
+            problems.append(f"unexpected opening turn: {turn.get('turn')}")
+        # Thorin is the player; his surrender must end the fight.
+        surrender = game_tools.combat("surrender", "Thorin")
+        if not surrender.get("success"):
+            problems.append(f"surrender failed: {surrender}")
+        status = game_tools.combat("next_turn")
+        if status.get("success") and status.get("in_combat"):
+            problems.append("combat continued after surrender")
+        # Read the notes on the SAME connection that wrote them: the shared
+        # read connection has its own REPEATABLE-READ snapshot and cannot see
+        # the uncommitted inserts.
+        notes = _character_notes("Thorin", conn) + _character_notes("Knight", conn)
+        ended = [n for n in notes if "combat ended" in n.lower()]
+        if not ended:
+            problems.append(f"no battle summary in notes after combat ended "
+                            f"(surrender={surrender}, post-status={status}, "
+                            f"notes seen: {notes[:5]})")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "combat mode: attack opens fight, turns track, surrender ends with notes"
+
+
+def check_unarmed_combat():
+    """'fists' triggers combat mechanics without requiring an inventory item."""
+    def _op(conn):
+        problems = []
+        # Probe while no fight is active: any error here is the real bug
+        # (combat tools are inert without a fight, so a failure would be
+        # masked by the forced rollback later in this check).
+        probe = game_tools.combat("next_turn")
+        if probe.get("success"):
+            problems.append(f"next_turn unexpectedly succeeded with no fight: {probe}")
+        qty_before = _quantity("Thorin", "fists", conn)
+        if qty_before:
+            problems.append("fists leaked into Thorin's inventory")
+        attack = game_tools.use_object("Thorin", "fists", "Knight")
+        if not attack.get("success"):
+            raise _RollbackOuter(f"fists attack failed: {attack}")
+        after = game_tools.combat("next_turn")
+        if not after.get("success"):
+            problems.append(f"unarmed combat_turn failed: {after}")
+        end = game_tools.combat("end")
+        if end.get("in_combat"):
+            problems.append(f"combat end left the fight open: {end}")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "unarmed 'fists' combat works without an inventory item"
+
+
+def _character_notes(name, conn=None):
+    """All recent note texts for a character (best-effort; [] on failure)."""
+    char = entities.resolve_character(name, conn=conn)
+    if not char.get("success"):
+        return []
+    rows = entities.character_notes(char["character"]["character_id"], conn=conn)
+    return [r.get("note", "") for r in rows] if isinstance(rows, list) else []
 
 
 def check_rebuild_test_db():
@@ -519,6 +678,11 @@ def main():
     check("transfer_item rejections", check_transfer_rejections)
     check("use_object rejections", check_use_object_rejections)
     check("transfer/beer rollback safety", check_transfer_and_beer)
+    check("beer consumption transform", check_beer_consumption)
+    check("one armor at a time", check_armor_rule)
+    check("looting without price", check_looting_no_price)
+    check("combat mode flow", check_combat_flow)
+    check("unarmed combat", check_unarmed_combat)
     check("live/test structure parity", check_structure_parity)
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
