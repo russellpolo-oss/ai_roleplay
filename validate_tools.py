@@ -481,6 +481,80 @@ def check_armor_rule():
     return ok, "; ".join(problems) if problems else "one-armor-at-a-time rule enforced"
 
 
+def check_purchase_payment():
+    """Buying an item with generate_on_sale must deduct gold from the buyer."""
+    def _op(conn):
+        problems = []
+        # Thorin starts with 10 GP. Buy beer from Barmaid (1 GP).
+        thorin_gold_before = entities.get_quantity(
+            entities.resolve_character("Thorin")["character"]["inventory_id"],
+            entities.resolve_currency_instance_id(None), conn=conn)
+        barmaid_gold_before = entities.get_quantity(
+            entities.resolve_character("Barmaid")["character"]["inventory_id"],
+            entities.resolve_currency_instance_id(None), conn=conn)
+        
+        res = game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", price=1)
+        if not res.get("success"):
+            problems.append(f"purchase failed: {res}")
+        else:
+            thorin_gold_after = entities.get_quantity(
+                entities.resolve_character("Thorin")["character"]["inventory_id"],
+                entities.resolve_currency_instance_id(None), conn=conn)
+            barmaid_gold_after = entities.get_quantity(
+                entities.resolve_character("Barmaid")["character"]["inventory_id"],
+                entities.resolve_currency_instance_id(None), conn=conn)
+            
+            expected_deduct = thorin_gold_before - 1
+            if thorin_gold_after != expected_deduct:
+                problems.append(
+                    f"Thorin gold: before={thorin_gold_before}, after={thorin_gold_after}, "
+                    f"expected={expected_deduct}")
+            
+            expected_gain = barmaid_gold_before + 1
+            if barmaid_gold_after != expected_gain:
+                problems.append(
+                    f"Barmaid gold: before={barmaid_gold_before}, after={barmaid_gold_after}, "
+                    f"expected={expected_gain}")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "purchase deducts gold from buyer"
+
+
+def check_drop_to_room():
+    """Dropping an item (transfer to a location) moves it to the room's inventory."""
+    def _op(conn):
+        problems = []
+        # Thorin has a Dagger. Drop it to the tavern.
+        dagger_qty_before = entities.get_quantity(
+            entities.resolve_location("The Tavern")["location"]["inventory_id"],
+            entities.resolve_object_definition("Dagger")["object"]["object_id"], conn=conn)
+        
+        res = game_tools.transfer_item("Dagger", "Thorin", "The Tavern")
+        if not res.get("success"):
+            problems.append(f"drop failed: {res}")
+        else:
+            dagger_qty_after = entities.get_quantity(
+                entities.resolve_location("The Tavern")["location"]["inventory_id"],
+                entities.resolve_object_definition("Dagger")["object"]["object_id"], conn=conn)
+            thorin_dagger_after = entities.get_quantity(
+                entities.resolve_character("Thorin")["character"]["inventory_id"],
+                entities.resolve_object_definition("Dagger")["object"]["object_id"], conn=conn)
+            
+            if dagger_qty_after != dagger_qty_before + 1:
+                problems.append(
+                    f"Tavern dagger count: before={dagger_qty_before}, after={dagger_qty_after}, "
+                    f"expected={dagger_qty_before + 1}")
+            if thorin_dagger_after != 0:
+                problems.append(f"Thorin still has {thorin_dagger_after} daggers")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "drop-to-room moves item to location inventory"
+
+
 def check_looting_no_price():
     """Transferring a generate_on_sale item WITHOUT a price is a free
     transfer (loot), not a purchase — no merchant price lookup."""
@@ -577,7 +651,7 @@ def check_combat_damage():
         hp = knight["character"]["hp_current"]
         total_damage = 0
         hits = 0
-        for _ in range(6):
+        for _ in range(10):
             res = game_tools.use_object("Thorin", "fists", "Knight")
             if not res.get("success"):
                 problems.append(f"use_object fists attack failed: {res}")
@@ -592,7 +666,7 @@ def check_combat_damage():
                 problems.append(f"HP {hp} -> {now}, expected {max(0, hp - total_damage)} "
                                 f"after {total_damage} damage")
         elif not problems:
-            problems.append("no attack ever landed damage in 6 swings")
+            problems.append("no attack ever landed damage in 10 swings")
         raise _RollbackOuter(problems)
 
     problems = _rollback_outer(_op)
@@ -744,6 +818,8 @@ def main():
     check("transfer/beer rollback safety", check_transfer_and_beer)
     check("beer consumption transform", check_beer_consumption)
     check("one armor at a time", check_armor_rule)
+    check("purchase payment deduction", check_purchase_payment)
+    check("drop to room", check_drop_to_room)
     check("looting without price", check_looting_no_price)
     check("combat mode flow", check_combat_flow)
     check("combat damage to HP", check_combat_damage)

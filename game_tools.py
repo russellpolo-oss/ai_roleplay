@@ -269,12 +269,19 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
         return src_resolved
     source = src_resolved["character"]
 
-    dst_resolved = entities.resolve_character(destination_name)
-    if not dst_resolved["success"]:
-        return dst_resolved
-    destination = dst_resolved["character"]
+    # Destination can be either a character or a location (room).
+    dst_char = entities.resolve_character(destination_name)
+    if dst_char["success"]:
+        destination = dst_char["character"]
+        is_location = False
+    else:
+        loc_resolved = entities.resolve_location(destination_name, conn=conn)
+        if not loc_resolved["success"]:
+            return dst_char
+        destination = loc_resolved["location"]
+        is_location = True
 
-    if source["character_id"] == destination["character_id"]:
+    if not is_location and source["character_id"] == destination["character_id"]:
         return {"success": False, "error": "Source and destination are the same character."}
 
     buyer_currency_id = entities.resolve_currency_instance_id(None)
@@ -337,7 +344,7 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price):
                     ),
                 }
             generated = _generate_generated_item(
-                cursor, source["inventory_id"], destination["inventory_id"], obj["object_id"])
+                cursor, source["inventory_id"], destination["inventory_id"], obj["object_id"], price)
             return {
                 "success": True,
                 "object": obj["name"],
@@ -460,14 +467,14 @@ def _currency_instance(cursor, object_id):
     return rows[0][0] if rows else None
 
 
-def _generate_generated_item(cursor, seller_inventory_id, buyer_inventory_id, object_id):
+def _generate_generated_item(cursor, seller_inventory_id, buyer_inventory_id, object_id, price):
     """Handle a transfer of a generate_on_sale item (e.g. the Barmaid's beer).
 
     The seller's flagged instance is NEVER moved, consumed, or deleted: it is a
     permanent master copy. Each sale instead generates a brand-new instance with
     NO properties_override in the buyer's inventory (so giving it away later
-    behaves like an ordinary transfer), and payment (1 GP of currency) moves to
-    the seller. Caller must already have validated price and buyer funds.
+    behaves like an ordinary transfer), and payment (price GP of currency) moves
+    to the seller. Caller must already have validated price and buyer funds.
     """
     buyer_currency_id = entities.resolve_currency_instance_id(None)
 
@@ -488,8 +495,8 @@ def _generate_generated_item(cursor, seller_inventory_id, buyer_inventory_id, ob
     cur_inst = _currency_instance(cursor, buyer_currency_id)
     buyer_gold = entities.get_quantity(buyer_inventory_id, buyer_currency_id)
     seller_gold = entities.get_quantity(seller_inventory_id, buyer_currency_id)
-    _set_quantity(cursor, buyer_inventory_id, cur_inst, max(0, buyer_gold - 1))
-    _set_quantity(cursor, seller_inventory_id, cur_inst, seller_gold + 1)
+    _set_quantity(cursor, buyer_inventory_id, cur_inst, max(0, buyer_gold - price))
+    _set_quantity(cursor, seller_inventory_id, cur_inst, seller_gold + price)
     return 1
 
 
