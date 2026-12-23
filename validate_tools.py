@@ -16,6 +16,7 @@ from mysql.connector import Error as MySQLError
 import database
 import entities
 import game_tools
+import mechanics
 import tool_definitions
 
 RESULTS = []
@@ -65,7 +66,7 @@ def check_signatures():
         "interact": ["npc_identifier", "action", "new_mood", "new_mood_intensity"],
         "use_object": ["character", "object", "target"],
         "transfer_item": ["object", "source", "destination", "price"],
-        "combat": ["action"],
+        "combat": ["character", "action", "weapon", "target"],
     }
     for name, params in expected_params.items():
         fn = getattr(game_tools, name, None)
@@ -497,8 +498,10 @@ def check_looting_no_price():
 
 
 def check_combat_flow():
-    """A weapon attack opens combat mode; combat('next_turn') resolves moves
-    turn-for-turn; a surrender ends the fight with notes for both sides."""
+    """One-call-per-move combat: a weapon attack opens the fight; each combat()
+    call resolves ONE character's move and the turn must ALTERNATE (the turn is
+    persisted, not just in memory); defend halves the next blow; surrender ends
+    the fight with battle-summary notes for both sides."""
     def _op(conn):
         problems = []
         attack = game_tools.use_object("Knight", "Sword", "Thorin")
@@ -506,18 +509,40 @@ def check_combat_flow():
             raise _RollbackOuter(f"sword attack failed: {attack}")
         if not attack.get("combat"):
             problems.append("weapon attack did not report combat state")
-        turn = game_tools.combat("next_turn")
-        if not turn.get("success") or not turn.get("in_combat"):
-            problems.append(f"next_turn failed: {turn}")
-        # Thorin attacked, so he holds the opening turn; after his move the
-        # turn passes to the Knight (or the fight ends if he drops him).
-        elif turn.get("turn") not in ("Thorin", "Knight"):
-            problems.append(f"unexpected opening turn: {turn.get('turn')}")
-        # Thorin is the player; his surrender must end the fight.
-        surrender = game_tools.combat("surrender", "Thorin")
-        if not surrender.get("success"):
+        # The victim of the opening attack gets the first move: Thorin.
+        thorin_move = game_tools.combat(action="attack", weapon="Dagger")
+        if not thorin_move.get("success") or not thorin_move.get("in_combat"):
+            problems.append(f"Thorin move failed: {thorin_move}")
+        elif thorin_move.get("turn") != "Knight":
+            problems.append(f"turn after Thorin's move is {thorin_move.get('turn')}, "
+                            f"expected Knight (state: {thorin_move})")
+        # The Knight must now hold the turn.
+        knight_move = game_tools.combat(action="attack", weapon="Sword")
+        if not knight_move.get("success") or not knight_move.get("in_combat"):
+            problems.append(f"Knight move failed: {knight_move}")
+        elif knight_move.get("turn") != "Thorin":
+            problems.append(f"turn after Knight's move is {knight_move.get('turn')}, "
+                            f"expected Thorin (turn did not persist?)")
+        # Thorin moves again: turns must alternate, not re-resolve.
+        thorin_again = game_tools.combat(action="attack", weapon="Dagger")
+        if thorin_again.get("turn") != "Knight":
+            problems.append(f"turn did not alternate: {thorin_again.get('turn')}")
+        # Defend: Thorin braces; the next Knight blow is halved.
+        hp_before = entities.resolve_character("Thorin", conn=conn)["character"]["hp_current"]
+        defend = game_tools.combat(character="Thorin", action="defend")
+        if not defend.get("success"):
+            problems.append(f"defend failed: {defend}")
+        blow = game_tools.combat(action="attack", weapon="Sword")
+        hp_after = entities.resolve_character("Thorin", conn=conn)["character"]["hp_current"]
+        if not blow.get("success") or blow.get("damage", 0) <= 0:
+            problems.append(f"blow at defending Thorin failed: {blow}")
+        elif hp_before - hp_after != blow.get("damage"):
+            problems.append(f"HP drop {hp_before - hp_after} != reported damage {blow.get('damage')}")
+        # Surrender ends the fight with notes on both sides.
+        surrender = game_tools.combat(character="Thorin", action="surrender")
+        if not surrender.get("success") or surrender.get("in_combat"):
             problems.append(f"surrender failed: {surrender}")
-        status = game_tools.combat("next_turn")
+        status = game_tools.combat(action="attack", weapon="Sword")
         if status.get("success") and status.get("in_combat"):
             problems.append("combat continued after surrender")
         # Read the notes on the SAME connection that wrote them: the shared
@@ -527,13 +552,52 @@ def check_combat_flow():
         ended = [n for n in notes if "combat ended" in n.lower()]
         if not ended:
             problems.append(f"no battle summary in notes after combat ended "
-                            f"(surrender={surrender}, post-status={status}, "
-                            f"notes seen: {notes[:5]})")
+                            f"(surrender={surrender}, notes seen: {notes[:5]})")
         raise _RollbackOuter(problems)
 
     problems = _rollback_outer(_op)
     ok = not problems
-    return ok, "; ".join(problems) if problems else "combat mode: attack opens fight, turns track, surrender ends with notes"
+    return ok, "; ".join(problems) if problems else "combat: turns alternate and persist, defend halves, surrender ends with notes"
+
+
+def check_combat_damage():
+    """Repeated weapon attacks must actually subtract hit points: hammer the
+    Knight with use_object until an attack lands damage, then assert HP
+    dropped by exactly the reported damage."""
+    def _op(conn):
+        problems = []
+        # Open a fight first: use_object only deals weapon damage once combat
+        # is engaged (a bare weapon swing outside combat still opens it).
+        opening = game_tools.use_object("Knight", "Sword", "Thorin")
+        if not opening.get("success"):
+            raise _RollbackOuter(f"opening attack failed: {opening}")
+        knight = entities.resolve_character("Knight", conn=conn)
+        if not knight.get("success"):
+            raise _RollbackOuter(f"Knight resolve failed: {knight}")
+        hp = knight["character"]["hp_current"]
+        total_damage = 0
+        hits = 0
+        for _ in range(6):
+            res = game_tools.use_object("Thorin", "fists", "Knight")
+            if not res.get("success"):
+                problems.append(f"use_object fists attack failed: {res}")
+                break
+            hits += 1
+            if res.get("damage", 0) > 0:
+                total_damage += res["damage"]
+                break
+        if hits and total_damage > 0:
+            now = entities.resolve_character("Knight", conn=conn)["character"]["hp_current"]
+            if now != max(0, hp - total_damage):
+                problems.append(f"HP {hp} -> {now}, expected {max(0, hp - total_damage)} "
+                                f"after {total_damage} damage")
+        elif not problems:
+            problems.append("no attack ever landed damage in 6 swings")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    ok = not problems
+    return ok, "; ".join(problems) if problems else "repeated attacks subtract hit points until damage lands"
 
 
 def check_unarmed_combat():
@@ -543,21 +607,21 @@ def check_unarmed_combat():
         # Probe while no fight is active: any error here is the real bug
         # (combat tools are inert without a fight, so a failure would be
         # masked by the forced rollback later in this check).
-        probe = game_tools.combat("next_turn")
+        probe = game_tools.combat(action="attack", weapon="fists")
         if probe.get("success"):
-            problems.append(f"next_turn unexpectedly succeeded with no fight: {probe}")
+            problems.append(f"combat attack unexpectedly succeeded with no fight: {probe}")
         qty_before = _quantity("Thorin", "fists", conn)
         if qty_before:
             problems.append("fists leaked into Thorin's inventory")
         attack = game_tools.use_object("Thorin", "fists", "Knight")
         if not attack.get("success"):
             raise _RollbackOuter(f"fists attack failed: {attack}")
-        after = game_tools.combat("next_turn")
+        after = game_tools.combat(action="attack", weapon="fists")
         if not after.get("success"):
-            problems.append(f"unarmed combat_turn failed: {after}")
-        end = game_tools.combat("end")
-        if end.get("in_combat"):
-            problems.append(f"combat end left the fight open: {end}")
+            problems.append(f"unarmed combat move failed: {after}")
+        end = game_tools.combat(action="flee")
+        if end.get("success") and end.get("in_combat"):
+            problems.append(f"flee left the fight open: {end}")
         raise _RollbackOuter(problems)
 
     problems = _rollback_outer(_op)
@@ -682,6 +746,7 @@ def main():
     check("one armor at a time", check_armor_rule)
     check("looting without price", check_looting_no_price)
     check("combat mode flow", check_combat_flow)
+    check("combat damage to HP", check_combat_damage)
     check("unarmed combat", check_unarmed_combat)
     check("live/test structure parity", check_structure_parity)
 

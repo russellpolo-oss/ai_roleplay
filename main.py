@@ -57,11 +57,11 @@ range. This tool only changes mood and notes; it cannot affect HP or items.
 consumables). target is a character name or "self". The tool calculates all \
 damage/healing and hit/miss; do not state numbers the tool did not return. \
 Attacking another character with a weapon OPENS COMBAT — the result includes a \
-"combat" block telling you whose turn it is; keep calling combat(action="next_turn") \
-each round until combat ends. UNARMED ATTACK: call use_object with object="fists" \
-(no inventory item needed) for a punch. Consumables: drinking a Glass of Beer \
-TRANSFORMS it — the beer becomes an Empty Glass the drinker now carries. Unsupported \
-uses return an explanation — relay it in-fiction.
+"combat" block telling you whose turn it is. UNARMED ATTACK: call use_object \
+with object="fists" (no inventory item needed) for a punch. Consumables: \
+drinking a Glass of Beer TRANSFORMS it — the beer becomes an Empty Glass the \
+drinker now carries. Unsupported uses return an explanation — relay it \
+in-fiction.
 - transfer_item(object, source, destination, price) — moves an item between \
 characters' inventories. Use for gifts, theft, looting, and sales. OMIT "price" \
 for any free transfer — including looting a dead or defeated character (no price \
@@ -73,14 +73,21 @@ in the buyer's inventory, and pays her. The tool validates funds and rolls back 
 on any failure. ARMOR RULE: a character may carry only ONE piece of armor at a \
 time — transferring armor to someone already wearing armor fails until they give \
 their current armor away.
-- combat(action, character) — turn-based fight tracking in the current location. \
-A weapon or fists attack via use_object opens combat (the DEFENDER acts first). \
-Call combat(action="next_turn") to resolve the character whose turn it is — the \
-tool decides the attack outcome and returns whose turn it is now. Call \
-combat(action="surrender" or "flee", character="<name>") when a character gives \
-up; combat also ends automatically on a knockout. When the tool reports combat \
-ended, give the players a short battle summary (the summary is also saved to the \
-combatants' notes by the tool).
+- combat(character, action, weapon, target) — resolves ONE character's move in \
+the current fight. Call it once per move, in turn order. OMIT "character" to \
+act as whoever's turn it is. Valid moves: action="attack" with weapon=<object \
+name or "fists"> (ANY inventory object can be thrown/bludgeoned as an \
+improvised weapon at half damage — e.g. weapon="Glass of Beer"); \
+action="defend" (the defender braces: the next blow against them is halved); \
+action="flee" or "surrender" (that character leaves/yields and the fight ends). \
+COMBAT FLOW: the first attack opens combat and the DEFENDER acts first. Each \
+tool call resolves that character's move and returns whose turn it is now; \
+repeat until the tool reports combat ended (knockout, flee, or surrender), then \
+give the players a short battle summary (the tool also saves it to the \
+combatants' notes). PLAYER MOVES during combat are limited to: attack, defend, \
+flee, surrender — plus looking around, which is FREE and does not end the turn. \
+Refuse other player actions in-fiction ("you don't have time for that, you are \
+fighting the knight!"). NPC moves are whatever the scene calls for.
 
 ## Style
 - Narrate vividly but concisely. Speak NPC dialogue in their voice (the Barmaid \

@@ -162,27 +162,37 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "combat",
             "description": (
-                "Track turn-based combat in the current location. A weapon attack "
-                "(or an unarmed 'fists' attack) via use_object opens combat and the "
-                "defender acts first. Call with action='next_turn' to resolve the "
-                "character whose turn it is (they attack; damage is computed by the "
-                "system) and receive whose turn it is now. Call with "
-                "action='surrender'/'flee' plus a character name to end the fight, "
-                "or action='end' for a draw. Combat also ends automatically when a "
-                "combatant is knocked out. A battle summary is saved to the "
-                "combatants' notes when it ends."
+                "Resolve ONE character's move in the current location's fight. "
+                "Call this once per character move, in turn order. The first "
+                "attack (via use_object or here) opens the fight and the "
+                "DEFENDER acts first. Valid player moves during combat: attack "
+                "(with a weapon, fists, or any inventory object as an improvised "
+                "weapon), defend (halves the next blow), flee, surrender. Looking "
+                "around is a free action that does NOT end the turn; other "
+                "non-combat actions should be refused in-fiction ('you don't have "
+                "time for that, you are fighting!'). The fight ends when a "
+                "combatant flees, surrenders, or is knocked out; a battle summary "
+                "is saved to both combatants' notes."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {
-                        "type": "string",
-                        "description": "One of: 'next_turn' (resolve the current character's turn), 'surrender', 'flee', 'end'.",
-                        "enum": ["next_turn", "surrender", "flee", "end"],
-                    },
                     "character": {
                         "type": "string",
-                        "description": "Character name. Required for action='surrender' or 'flee'; ignored otherwise.",
+                        "description": "Character making the move. OMIT to act as whoever's turn it is.",
+                    },
+                    "action": {
+                        "type": "string",
+                        "description": "One of: 'attack', 'defend', 'flee', 'surrender'.",
+                        "enum": ["attack", "defend", "flee", "surrender"],
+                    },
+                    "weapon": {
+                        "type": "string",
+                        "description": "For action='attack': the object used (e.g. 'Dagger', 'fists', or any inventory object thrown at the opponent).",
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "For action='attack': the character attacked. Defaults to the actor's opponent in the fight.",
                     },
                 },
                 "required": ["action"],

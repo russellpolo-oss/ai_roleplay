@@ -620,29 +620,19 @@ def sell_beer_to(buyer_name):
 # Tool 6: combat (turn-based fight tracking)
 # ---------------------------------------------------------------------------
 
-def combat(action, character=None):
-    """Tool 6: Track whose turn it is in the current location's fight.
+def combat(character=None, action="attack", weapon=None, target=None):
+    """Tool 6: Resolve ONE character's move in the current location's fight.
 
-    action='next_turn' resolves the acting character's move (they attack;
-    hit/damage are computed by the system) and returns whose turn it is now.
-    action='surrender'/'flee' with a character name ends the fight.
-    action='end' closes the fight as a draw. A battle summary is written to
-    both combatants' notes when the fight ends.
+    The LLM calls this once per character move. action:
+      'attack'    — strike with `weapon` (an object name, or 'fists' for
+                    unarmed). Any inventory object works as an improvised
+                    weapon at half damage. `target` defaults to the actor's
+                    opponent.
+      'defend'    — brace; the next blow against this character is halved.
+      'flee'      — this character runs; the fight ends.
+      'surrender' — this character yields; the fight ends.
+    Omit `character` to act as whoever's turn it is. A battle summary is
+    written to both combatants' notes when the fight ends.
     """
-    if not isinstance(action, str) or not action.strip():
-        return {"success": False, "error": "action must be a non-empty string."}
-    action = action.strip().lower()
-
-    if action == "next_turn":
-        return mechanics.combat_turn()
-    if action in ("surrender", "flee", mechanics.SURRENDERED, mechanics.FLEES):
-        if not character:
-            return {"success": False,
-                    "error": f"action='{action}' requires the character name."}
-        if action in ("surrender", mechanics.SURRENDERED):
-            return mechanics.combat_surrender(character)
-        return mechanics.combat_flee(character)
-    if action == "end":
-        return mechanics.combat_end()
-    return {"success": False,
-            "error": "Unknown combat action. Use 'next_turn', 'surrender', 'flee', or 'end'."}
+    return mechanics.combat_move(character=character, action=action,
+                                 weapon=weapon, target=target)

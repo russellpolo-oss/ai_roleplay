@@ -5,10 +5,12 @@ amounts are always calculated here, never supplied by the LLM.
 
 Combat is turn-based and tracked in the active location's inventory via the
 "__combat__" pseudo-object:
-  * A weapon attack (use_object) opens combat and applies the hit.
-  * Each combat() call reports whose turn it is, or ends the fight when the
-    attacker surrenders/knocks out a defender. Combat can also be closed
-    manually by calling combat() with action "end".
+  * The first attack (use_object) opens combat and applies the hit; the
+    defender acts first.
+  * Each combat() call resolves ONE character's move (attack with any object,
+    defend, flee, or surrender) and advances the persisted turn. The fight
+    ends when a combatant surrenders, flees, or is knocked out; a battle
+    summary is saved to both combatants' notes.
 """
 
 import database
@@ -164,10 +166,12 @@ def _use_weapon(conn, character, weapon, target_name):
             ),
         )
         _note_all_combatants(conn, character["name"], weapon["name"], target["name"], damage)
-        _set_combat_active(conn, character, target, weapon["name"])
+        state = _set_combat_active(conn, character, target, weapon["name"])
     finally:
         cursor.close()
 
+    already = (state or {}).get("already_open")
+    turn = (state or {}).get("turn")
     if defeated:
         return {
             "success": True,
@@ -185,6 +189,10 @@ def _use_weapon(conn, character, weapon, target_name):
                 f"for {damage} damage — {target['name']} is defeated."
             ),
         }
+    if already:
+        opening = ""
+    else:
+        opening = f" Combat begins — {turn}'s turn."
     return {
         "success": True,
         "effect": "attack",
@@ -198,7 +206,7 @@ def _use_weapon(conn, character, weapon, target_name):
         "combat": _combat_status_dict(character["name"], target["name"], ended=False),
         "message": (
             f"{character['name']} attacks {target['name']} with a {weapon['name']} "
-            f"for {damage} damage. Combat begins — {target['name']}'s turn."
+            f"for {damage} damage.{opening}"
         ),
     }
 
@@ -246,7 +254,9 @@ def _use_unarmed(conn, character, target_name):
     hit, damage = _unarmed_roll(character)
     if not hit:
         _note_all_combatants(conn, character["name"], "fists", target["name"], 0)
-        _set_combat_active(conn, character, target, "fists")
+        state = _set_combat_active(conn, character, target, "fists")
+        already = (state or {}).get("already_open")
+        opening = "" if already else f" Combat begins — {target['name']}'s turn."
         return {
             "success": True,
             "effect": "attack",
@@ -261,7 +271,7 @@ def _use_unarmed(conn, character, target_name):
             "combat": _combat_status_dict(character["name"], target["name"], ended=False),
             "message": (
                 f"{character['name']} swings {character['name']}'s fists at {target['name']} "
-                f"but misses. Combat begins — {target['name']}'s turn."
+                f"but misses.{opening}"
             ),
         }
 
@@ -290,7 +300,9 @@ def _use_unarmed(conn, character, target_name):
     finally:
         cursor.close()
     _note_all_combatants(conn, character["name"], "fists", target["name"], damage)
-    _set_combat_active(conn, character, target, "fists")
+    state = _set_combat_active(conn, character, target, "fists")
+    already = (state or {}).get("already_open")
+    opening = "" if already else f" Combat begins — {target['name']}'s turn."
 
     if defeated:
         return {
@@ -323,8 +335,8 @@ def _use_unarmed(conn, character, target_name):
         "target_defeated": False,
         "combat": _combat_status_dict(character["name"], target["name"], ended=False),
         "message": (
-            f"{character['name']} lands a punch on {target['name']} for {damage} damage. "
-            f"Combat begins — {target['name']}'s turn."
+            f"{character['name']} lands a punch on {target['name']} for {damage} damage."
+            f"{opening}"
         ),
     }
 
@@ -521,7 +533,10 @@ def _combat_marker_object_id(conn=None):
     foreign-key checks read the shared-locked objects row and fail with
     HA_ERR_RECORD_CHANGED (errno 1020) — everything touching the marker must
     go through one connection."""
-    obj = entities.resolve_object_definition(COMBAT_TRACKER_NAME, conn=conn)
+    if conn is not None:
+        obj = entities.resolve_object_definition(COMBAT_TRACKER_NAME, conn=conn)
+    else:
+        obj = entities.resolve_object_definition(COMBAT_TRACKER_NAME)
     if obj.get("success"):
         return obj["object"]["object_id"]
     # resolve_object_definition reports BOTH "not found" and "duplicate" as
@@ -572,7 +587,7 @@ def _combat_marker_instance(conn, inventory_id, object_id):
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT oi.instance_id FROM object_instances oi "
+            "SELECT oi.instance_id, oi.properties_override FROM object_instances oi "
             "JOIN inventory_contents ic ON ic.instance_id = oi.instance_id "
             "WHERE oi.object_id = %s AND ic.inventory_id = %s LIMIT 1",
             (object_id, inventory_id))
@@ -655,7 +670,10 @@ def _write_combat_marker(conn, state):
     inventory_contents.quantity = 1 encoding 'fight open' (the row's
     presence alone signals open, per the quantity > 0 CHECK)."""
     import json as _json
-    loc = entities.resolve_location(conn=conn)
+    # resolve_location(name=None) ignores conn and reads the player's location
+    # on the shared connection; the inventory_id it returns is still valid for
+    # the txn connection (locations are not rewritten mid-fight).
+    loc = entities.resolve_location()
     if not loc.get("success"):
         return
     object_id = _combat_marker_object_id(conn=conn)
@@ -687,11 +705,22 @@ def _write_combat_marker(conn, state):
 
 
 def _set_combat_active(conn, character, target, weapon_name):
-    """Mark the active location's fight as open; the defender moves first
-    (the attacker just struck)."""
-    loc = entities.resolve_location(conn=conn)
+    """Mark the active location's fight as open. The first attack opens the
+    fight and hands the turn to the DEFENDER (the attacker just struck). If a
+    fight is already open, its state is preserved (turn order untouched) and
+    the result carries 'already_open' so callers don't re-announce the start."""
+    # resolve_location(name=None) resolves the active player's location via the
+    # shared connection and ignores the conn parameter; passing the txn conn
+    # would make the subsequent marker lookup fail (the marker was written on
+    # that conn, so the shared read cannot see it).
+    loc = entities.resolve_location()
     if not loc.get("success"):
         return None
+    object_id = _combat_marker_object_id(conn=conn)
+    instance_id = _combat_marker_instance(conn, loc["location"]["inventory_id"], object_id)
+    existing = _combat_marker_state(conn, instance_id)
+    if existing and existing.get("fight") == "active":
+        return {"already_open": True, **existing}
     state = {
         "fight": "active",
         "attacker": character["name"],
@@ -701,15 +730,13 @@ def _set_combat_active(conn, character, target, weapon_name):
         "turn": target["name"],
         "weapon": weapon_name,
     }
-    object_id = _combat_marker_object_id(conn=conn)
-    _combat_marker_instance(conn, loc["location"]["inventory_id"], object_id)
     _write_combat_marker(conn, state)
     return state
 
 
 def _read_combat_state_txn(conn):
     """Read the fight state using an existing transaction connection."""
-    loc = entities.resolve_location(conn=conn)
+    loc = entities.resolve_location()
     if not loc.get("success"):
         return None
     object_id = _combat_marker_object_id(conn=conn)
@@ -718,12 +745,18 @@ def _read_combat_state_txn(conn):
 
 
 def _read_combat_state():
+    # resolve_location(name=None) resolves the active player's location via
+    # the shared connection; it cannot be given a transaction conn, so the
+    # location lookup happens on the default connection and the marker read
+    # inside the transaction reuses that inventory_id.
     loc = entities.resolve_location()
     if not loc.get("success"):
         return None
 
     def _op(conn):
-        return _read_combat_state_txn(conn)
+        object_id = _combat_marker_object_id(conn=conn)
+        marker = _combat_marker_instance(conn, loc["location"]["inventory_id"], object_id)
+        return _combat_marker_state(conn, marker)
 
     try:
         return database.transaction(_op)
@@ -754,60 +787,103 @@ def _character_name_by_id(character_id):
     return rows[0][0] if rows else "?"
 
 
-def combat_turn():
-    """Advance the fight: the LLM calls this once per move. The character whose
-    turn it is either attacks (the next combatant's turn is returned), flees,
-    surrenders, or is knocked out — combat then ends and a battle summary is
-    saved to both combatants' notes."""
+def _opponent_id(state, actor_id):
+    return (state["defender_id"] if actor_id == state["attacker_id"]
+            else state["attacker_id"])
+
+
+def combat_move(character=None, action="attack", weapon=None, target=None):
+    """Resolve ONE character's combat move. The LLM calls this once per move;
+    the engine resolves the outcome and advances the turn.
+
+    action:
+      'attack'    — strike the target with `weapon` (object name, or 'fists'
+                    for unarmed). Any inventory object can be used as an
+                    improvised weapon; weapons get full Strength damage.
+      'defend'    — brace for the next blow; incoming damage is halved
+                    (rounded up) until the defender's next move.
+      'flee'      — this character runs from the fight; it ends.
+      'surrender' — this character yields; it ends.
+
+    `target` defaults to the acting character's opponent in the fight. When
+    the actor was NOT the character whose turn it was, the engine reports the
+    mismatch (the LLM should keep moves in turn order) but still resolves the
+    move mechanically."""
+    if not isinstance(action, str) or not action.strip():
+        return {"success": False, "error": "action must be a non-empty string."}
+    action = action.strip().lower()
+    if action not in ("attack", "defend", "flee", "surrender"):
+        return {"success": False,
+                "error": "Unknown combat action. Use 'attack', 'defend', 'flee', or 'surrender'."}
+
     def _op(conn):
         state = _read_combat_state_txn(conn)
         if not state or state.get("fight") != "active":
             raise _CombatEnded("No active combat in the current location.")
-        turn = state.get("turn")
-        if not turn:
-            raise _CombatEnded("The battle is already over.")
 
-        resolved = entities.resolve_character(turn)
-        if not resolved.get("success"):
-            raise database.DatabaseError(resolved["error"])
-        actor = resolved["character"]
-
-        actor_id = actor["character_id"]
-        other_id = (state["defender_id"] if actor_id == state["attacker_id"]
-                    else state["attacker_id"])
+        actor_id, actor_name, actor = _resolve_actor(conn, character, state)
+        other_id = _opponent_id(state, actor_id)
         other_name = _character_name_by_id(other_id)
+        in_turn = (state.get("turn") or "").strip().lower() == actor_name.strip().lower()
 
-        lowered = turn.strip().lower()
-        if lowered in (SURRENDERED, FLEES):
-            _close_state(state, f"{actor['name']} {lowered}", conn)
-            _summary(conn, actor_id, other_id, f"{actor['name']} {lowered}",
-                     actor_won=(actor_id == state["attacker_id"]))
+        if action in ("flee", "surrender"):
+            won_text = ("fled the battle" if action == "flee"
+                        else "surrendered to the victor")
+            _close_state(state, f"{actor_name} {won_text}", conn)
+            _summary(conn, actor_id, other_id, f"{actor_name} {won_text}",
+                     actor_won=False)
             return {"success": True, "in_combat": False,
-                    "message": f"Combat ended: {actor['name']} {lowered}."}
+                    "message": f"Combat ended: {actor_name} {won_text}. "
+                               f"Victor: {other_name}."}
 
-        hit, damage = _unarmed_roll(actor)
-        if not hit:
-            _note(conn, other_id, f"{actor['name']} attacked with fists but missed.")
+        if action == "defend":
+            state["defending"] = actor_name
             _set_turn_state(state, other_name, conn)
+            _note(conn, actor_id, f"{actor_name} braces for the next attack (defending).")
             return {"success": True, "in_combat": True, "turn": other_name,
-                    "message": (f"{actor['name']} attacks {other_name} but misses. "
+                    "message": (f"{actor_name} takes a defensive stance. "
                                 f"The turn passes to {other_name}.")}
 
-        new_hp = _apply_hp_txn(conn, other_id, damage)
-        _note(conn, other_id,
-              f"Took {damage} damage from {actor['name']}'s attack. HP -> {new_hp}.")
-        if new_hp == 0:
-            _close_state(state, f"{other_name} was defeated", conn)
-            _summary(conn, actor_id, other_id,
-                     f"{other_name} was defeated by {actor['name']}",
-                     actor_won=(actor_id == state["attacker_id"]))
-            return {"success": True, "in_combat": False,
-                    "message": f"Combat ended: {other_name} was defeated by {actor['name']}."}
+        # --- attack ---
+        if not weapon:
+            raise _CombatEnded("action='attack' requires a weapon (object name or 'fists').")
+        target_name = target or other_name
+        target_resolved = entities.resolve_character(target_name, conn=conn)
+        if not target_resolved.get("success"):
+            raise database.DatabaseError(target_resolved["error"])
+        target_char = target_resolved["character"]
+        if target_char["character_id"] == actor_id:
+            raise _CombatEnded("A character cannot attack themselves in combat.")
 
-        _set_turn_state(state, other_name, conn)
-        return {"success": True, "in_combat": True, "turn": other_name,
-                "message": (f"{actor['name']} attacks {other_name} for {damage} damage "
-                            f"(HP {new_hp}). The turn passes to {other_name}.")}
+        result = _resolve_attack(conn, state, actor, weapon.strip(), target_char)
+        if not result.get("success"):
+            return result
+        if result.get("target_defeated"):
+            _close_state(state, f"{target_char['name']} was defeated", conn)
+            _summary(conn, actor_id, target_char["character_id"],
+                     f"{target_char['name']} was defeated by {actor['name']}",
+                     actor_won=True)
+            return {"success": True, "in_combat": False, "turn": None,
+                    "message": result["message"] + " Combat ends."}
+
+        previous_turn = (state.get("turn") or "").strip()
+        state["turn"] = other_name
+        _write_combat_marker(conn, state)
+        payload = {
+            "success": True,
+            "in_combat": True,
+            "turn": other_name,
+            "effect": "attack",
+            "weapon": result["weapon"],
+            "damage": result.get("damage", 0),
+            "target_hp_current": result.get("target_hp_current"),
+            "target_defeated": False,
+            "message": result["message"],
+        }
+        if not in_turn:
+            payload["out_of_turn"] = True
+            payload["message"] += f" (Note: it was {previous_turn}'s turn.)"
+        return payload
 
     try:
         return database.transaction(_op)
@@ -815,36 +891,108 @@ def combat_turn():
         return {"success": False, "error": exc.message}
     except database.DatabaseError as exc:
         return {"success": False, "error": str(exc)}
+
+
+def _resolve_actor(conn, character, state):
+    """Resolve the acting character. With an explicit name, use it; otherwise
+    the character whose turn it is (per the persisted fight state)."""
+    name = character or state.get("turn")
+    if not name:
+        raise database.DatabaseError("No character specified and no turn in the fight state.")
+    resolved = entities.resolve_character(name, conn=conn)
+    if not resolved.get("success"):
+        raise database.DatabaseError(resolved["error"])
+    c = resolved["character"]
+    return c["character_id"], c["name"], c
+
+
+def _resolve_attack(conn, state, actor, weapon_name, target):
+    """Resolve one attack from `actor` to `target`. Handles weapons (full
+    Strength damage, always hits), fists (Dexterity hit roll), and improvised
+    objects (improvised: always hits, reduced damage). Applies defending
+    halving, HP updates, and notes. Returns a use_object-style result dict."""
+    target_id = target["character_id"]
+    lowered = weapon_name.lower()
+    notes = []
+
+    if lowered in UNARMED_NAMES:
+        hit, damage = _unarmed_roll(actor)
+        label = "fists"
+    else:
+        obj_res = entities.resolve_object_definition(weapon_name, conn=conn)
+        if not obj_res.get("success"):
+            raise database.DatabaseError(obj_res["error"])
+        obj = obj_res["object"]
+        category = (obj.get("category") or "").lower()
+        if category == "weapon":
+            hit, damage, label = True, _damage_for_wielder(actor), obj["name"]
+        else:
+            # Improvised weapon: throwing a glass, bludgeoning with armor...
+            hit = True
+            damage = max(1, _damage_for_wielder(actor) // 2)
+            label = obj["name"]
+
+    defending = (state.get("defending") or "").strip().lower()
+    is_defending_target = defending == target["name"].strip().lower()
+    if is_defending_target and damage:
+        damage = (damage + 1) // 2
+        notes.append("defending halved the damage")
+
+    if not hit:
+        _note(conn, target_id, f"{actor['name']} attacked with {label} but missed.")
+        return {
+            "success": True, "effect": "attack", "weapon": label,
+            "hit": False, "damage": 0,
+            "target_hp_current": target["hp_current"],
+            "target_hp_max": target["hp_max"], "target_defeated": False,
+            "message": (f"{actor['name']} attacks {target['name']} with {label} "
+                        f"but misses."),
+        }
+
+    new_hp = _apply_hp_txn(conn, target_id, damage)
+    hp_note = (f"Took {damage} damage from {actor['name']}'s {label}. "
+               f"HP -> {new_hp}.")
+    if notes:
+        hp_note += " (" + "; ".join(notes) + ")"
+    _note(conn, target_id, hp_note)
+    # A landed attack ends the defender's stance: clear 'defending' from the
+    # persisted marker state (the caller re-persists turn order afterwards).
+    if is_defending_target:
+        import json as _json
+        state.pop("defending", None)
+        loc = entities.resolve_location(conn=conn)
+        if loc.get("success"):
+            object_id = _combat_marker_object_id(conn=conn)
+            marker_id = _combat_marker_instance(
+                conn, loc["location"]["inventory_id"], object_id)
+            cursor = conn.cursor()
+            try:
+                cursor.execute(
+                    "UPDATE object_instances SET properties_override = %s "
+                    "WHERE instance_id = %s",
+                    (_json.dumps(state), marker_id))
+            finally:
+                cursor.close()
+
+    return {
+        "success": True, "effect": "attack", "weapon": label,
+        "hit": True, "damage": damage,
+        "target_hp_current": new_hp,
+        "target_hp_max": target["hp_max"],
+        "target_defeated": new_hp == 0,
+        "message": (f"{actor['name']} attacks {target['name']} with {label} "
+                    f"for {damage} damage (HP {new_hp})."),
+    }
 
 
 def combat_flee(character_name):
     """The named character flees the fight, ending it."""
-    return _resolve_and_close(character_name, "fled the battle")
+    return combat_move(character=character_name, action="flee")
 
 
 def combat_surrender(character_name):
     """The named character surrenders, ending the fight."""
-    return _resolve_and_close(character_name, "surrendered to the victor")
-
-
-def combat_end():
-    """Manually end the current fight (draw / stalemate / the DM decides)."""
-    def _op(conn):
-        state = _read_combat_state_txn(conn)
-        if not state or state.get("fight") != "active":
-            raise _CombatEnded("No active combat in the current location.")
-        reason = "the battle ended without a decisive outcome"
-        _close_state(state, reason, conn)
-        _summary(conn, state["attacker_id"], state["defender_id"], reason,
-                 actor_won=None)
-        return {"success": True, "in_combat": False, "message": f"Combat ended: {reason}."}
-
-    try:
-        return database.transaction(_op)
-    except _CombatEnded as exc:
-        return {"success": False, "error": exc.message}
-    except database.DatabaseError as exc:
-        return {"success": False, "error": str(exc)}
+    return combat_move(character=character_name, action="surrender")
 
 
 # --- combat helpers ------------------------------------------------------
@@ -857,7 +1005,12 @@ def _close_state(state, reason, conn):
 
 
 def _set_turn_state(state, new_turn, conn):
+    """Record the next actor in the fight state AND persist it to the marker.
+    The in-memory mutation alone is not enough: the marker's properties_override
+    is the only durable record of whose turn it is, and without the write-back
+    every combat call would re-resolve the same character."""
     state["turn"] = new_turn
+    _write_combat_marker(conn, state)
 
 
 def _apply_hp_txn(conn, character_id, damage):
@@ -895,31 +1048,3 @@ def _summary(conn, actor_id, other_id, reason, actor_won=None):
             won = (actor_id == cid) == bool(actor_won)
             won_text = " (victor)" if won else " (defeated)"
         _note(conn, cid, f"Combat ended: {reason}{won_text}.")
-
-
-def _resolve_and_close(character_name, reason):
-    resolved = entities.resolve_character(character_name)
-    if not resolved.get("success"):
-        return {"success": False, "error": resolved["error"]}
-    actor = resolved["character"]
-
-    def _op(conn):
-        state = _read_combat_state_txn(conn)
-        if not state or state.get("fight") != "active":
-            raise _CombatEnded("No active combat in the current location.")
-        actor_id = actor["character_id"]
-        other_id = (state["defender_id"] if actor_id == state["attacker_id"]
-                    else state["attacker_id"])
-        other_name = _character_name_by_id(other_id)
-        _close_state(state, f"{actor['name']} {reason}", conn)
-        _summary(conn, actor_id, other_id, f"{actor['name']} {reason}",
-                 actor_won=(actor_id == state["attacker_id"]))
-        return {"success": True, "in_combat": False,
-                "message": f"Combat ended: {actor['name']} {reason}. Other side: {other_name}."}
-
-    try:
-        return database.transaction(_op)
-    except _CombatEnded as exc:
-        return {"success": False, "error": exc.message}
-    except database.DatabaseError as exc:
-        return {"success": False, "error": str(exc)}
