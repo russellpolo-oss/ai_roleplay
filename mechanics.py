@@ -13,18 +13,19 @@ Combat is turn-based and tracked in the active location's inventory via the
     summary is saved to both combatants' notes.
 """
 
+import random
+import re
+
 import database
 import entities
 
-# Damage rule: base weapon damage scales with the wielder's Strength.
-# Adjust this constant to change all weapon damage.
-WEAPON_DAMAGE_PER_STRENGTH = 1  # damage = strength * this
-
-# Unarmed ("fists") combat: damage scales with Strength, accuracy with
-# Dexterity. Tuned so a pair of 10/10 characters connect about half the time.
-UNARMED_DAMAGE_PER_STRENGTH = 1   # damage = strength * this
-UNARMED_HIT_BASE = 0.35           # base hit chance
-UNARMED_HIT_PER_DEXTERITY = 0.03  # + this per point of dexterity above 10
+# Attack rules. To hit: d20 + weapon "hit" must be GREATER than the target's
+# armor class (base + the "armor_class" of any armor worn). Damage: the weapon's
+# "damage" property, "dXX+YY", where either part may be omitted.
+HIT_DIE = 20
+BASE_ARMOR_CLASS = 5
+DEFAULT_DAMAGE_DIE = 6
+MIN_HIT_DAMAGE = 1  # a landed hit always hurts, even with a negative modifier
 
 # Combat state is tracked as a pseudo-object in the active location's
 # inventory. One fight per location is enough for Phase 1.
@@ -36,29 +37,100 @@ DEAD = "dead"
 UNCONSCIOUS = "unconscious"
 SURRENDERED = "surrendered"
 
-# Pseudo-weapon names accepted by use_object for unarmed attacks. They are
-# not inventory objects: hit chance comes from Dexterity, damage from Strength.
-UNARMED_NAMES = ("fists", "hands", "unarmed attack")
+# Other names for the "Hands" weapon. Hands is an ordinary weapon definition
+# whose "intrinsic" property means every character always has it.
+UNARMED_OBJECT_NAME = "Hands"
+UNARMED_ALIASES = ("fists", "unarmed attack")
+
+_DAMAGE_PATTERN = re.compile(r"(?:d([1-9]\d*))?([+-]\d+)?")
 
 
-def _damage_for_wielder(character: dict) -> int:
-    return max(1, int(character.get("strength", 10)) * WEAPON_DAMAGE_PER_STRENGTH)
+def _roll_die(sides: int) -> int:
+    return random.randint(1, sides)
 
 
-def _unarmed_roll(character: dict):
-    """Resolve an unarmed (fists) attack: hit chance from Dexterity, damage
-    from Strength. Returns (hit: bool, damage: int)."""
-    import random
-    dex = int(character.get("dexterity", 10))
-    hit_chance = UNARMED_HIT_BASE + max(0, dex - 10) * UNARMED_HIT_PER_DEXTERITY
-    hit = random.random() < hit_chance
-    damage = max(1, int(character.get("strength", 10)) * UNARMED_DAMAGE_PER_STRENGTH)
-    return hit, damage
+def _int_property(props: dict, key: str) -> int:
+    """Integer property such as 2, "+6" or "-1"; 0 if missing or malformed."""
+    try:
+        return int(props.get(key, 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_damage(spec) -> tuple:
+    """Parse "dXX+YY" into (die size, modifier). A missing part (or a
+    malformed spec) falls back to the default d6 / +0."""
+    text = re.sub(r"\s+", "", str(spec or "")).lower()
+    match = _DAMAGE_PATTERN.fullmatch(text)
+    if not match:
+        return DEFAULT_DAMAGE_DIE, 0
+    return int(match.group(1) or DEFAULT_DAMAGE_DIE), int(match.group(2) or 0)
+
+
+def _armor_class(conn, character: dict) -> int:
+    """Base armor class plus worn armor. Carried armor counts as worn: the
+    transfer rules allow only one piece per character."""
+    return BASE_ARMOR_CLASS + sum(
+        _int_property({**item["properties"], **item["properties_override"]}, "armor_class")
+        for item in entities.objects_in_inventory(character["inventory_id"], conn=conn)
+        if (item["category"] or "").lower() == "armor" and item["quantity"] > 0
+    )
+
+
+def _resolve_usable_object(conn, character: dict, name: str) -> dict:
+    """Resolve which object the character means by `name` ("Potion #8",
+    "Healing potion", "fists"...). It must be in their inventory unless it is
+    intrinsic (Hands), which everyone always has. The returned object's
+    properties are the definition's, overridden by those of the instance."""
+    if name.strip().lower() in UNARMED_ALIASES:
+        name = UNARMED_OBJECT_NAME
+    held = entities.match_objects(
+        entities.objects_in_inventory(character["inventory_id"], conn=conn), name)
+    if not held:
+        resolved = entities.resolve_object_definition(name, conn=conn)
+        if resolved.get("success") and not resolved["object"]["properties"].get("intrinsic"):
+            return {"success": False, "error": f"{character['name']} does not have '{name}'."}
+        return resolved
+    # Bar stock is set aside when an ordinary copy is held as well.
+    held = [o for o in held if not _non_transferable(o)] or held
+    if entities.count_variants(held) > 1:
+        return entities.ambiguous_object_error(character["name"], name, held)
+    obj = held[0]
+    return {"success": True, "object": {
+        **obj, "properties": {**obj["properties"], **obj["properties_override"]}}}
+
+
+def _non_transferable(obj: dict) -> bool:
+    return "non-transferable" in entities.parse_property_flags(obj["properties_override"])
+
+
+def _roll_attack(conn, weapon_props: dict, target: dict) -> tuple:
+    """Roll one attack. Returns (hit, damage, rolls); `rolls` is the
+    breakdown reported in tool results. Damage is 0 on a miss."""
+    hit_roll = _roll_die(HIT_DIE)
+    hit_modifier = _int_property(weapon_props, "hit")
+    armor_class = _armor_class(conn, target)
+    hit = hit_roll + hit_modifier > armor_class
+    rolls = {
+        "hit_roll": hit_roll,
+        "hit_modifier": hit_modifier,
+        "hit_total": hit_roll + hit_modifier,
+        "target_armor_class": armor_class,
+    }
+    if not hit:
+        return False, 0, rolls
+    die, modifier = _parse_damage(weapon_props.get("damage"))
+    damage_roll = _roll_die(die)
+    rolls.update(damage_die=f"d{die}", damage_roll=damage_roll, damage_modifier=modifier)
+    return True, max(MIN_HIT_DAMAGE, damage_roll + modifier), rolls
 
 
 def use_object_on_target(character_name: str, object_name: str, target_name: str):
     """Apply a mechanical effect of using `object_name` by `character_name`
     on `target_name` ('self' allowed). Runs in one transaction.
+
+    Rejected while a fight is active: moves must then go through combat(),
+    which uses up the character's turn.
 
     Returns a structured result dict; never raises raw SQL errors.
     """
@@ -71,51 +143,19 @@ def use_object_on_target(character_name: str, object_name: str, target_name: str
             return check
 
     def _apply(conn):
-        resolved_char = entities.resolve_character(character_name)
-        if not resolved_char.get("success"):
-            return resolved_char
-        character = resolved_char["character"]
-
-        # Unarmed attacks ("fists"/"hands"/"unarmed attack") are pseudo-weapons:
-        # no inventory object required, outcomes computed from character stats.
-        if object_name.strip().lower() in UNARMED_NAMES:
-            return _use_unarmed(conn, character, target_name)
-
-        resolved_obj = entities.resolve_object_definition(object_name)
-        if not resolved_obj.get("success"):
-            return resolved_obj
-        obj = resolved_obj["object"]
-
-        # Ownership validation: the character must possess the object.
-        quantity = entities.get_quantity(character["inventory_id"], obj["object_id"], conn=conn)
-        if quantity < 1:
+        fight = _active_fight(conn)
+        if fight:
             return {
                 "success": False,
-                "error": f"{character['name']} does not have '{object_name}'.",
-            }
-
-        category = (obj.get("category") or "").lower()
-        props = obj.get("properties") or {}
-
-        if category == "weapon":
-            return _use_weapon(conn, character, obj, target_name)
-        if category == "armor" and obj.get("equipped"):
-            return {
-                "success": False,
+                "in_combat": True,
+                "turn": fight.get("turn"),
                 "error": (
-                    f"'{obj['name']}' is armor: it protects while equipped, it is "
-                    "not something to use on a target."
+                    "use_object is blocked during combat. Use the combat tool "
+                    "instead (action='attack' with a weapon, 'defend', 'flee' or "
+                    f"'surrender'). It is {fight.get('turn')}'s turn."
                 ),
             }
-        if category in ("potion", "consumable") or props.get("consumable"):
-            return _use_consumable(conn, character, obj, target_name)
-        return {
-            "success": False,
-            "error": (
-                f"Using '{object_name}' (category '{category}') has no supported "
-                "mechanical effect yet."
-            ),
-        }
+        return _use_object(conn, character_name, object_name, target_name)
 
     try:
         return entities.database.transaction(_apply)
@@ -123,91 +163,122 @@ def use_object_on_target(character_name: str, object_name: str, target_name: str
         return {"success": False, "error": str(exc)}
 
 
-def _use_weapon(conn, character, weapon, target_name):
-    """A weapon attack on another character: apply the hit, then ENTER COMBAT
-    MODE. Combat is turn-based: subsequent combat() calls report whose turn it
-    is until a combatant surrenders, is knocked out, dies, or flees."""
-    if target_name.strip().lower() == "self":
+def _use_object(conn, character_name, object_name, target_name, attacking=False):
+    """use_object inside an open transaction. combat() attacks also come
+    through here, with attacking=True: any carried object is then swung or
+    thrown at the target instead of being used for its normal purpose."""
+    resolved_char = entities.resolve_character(character_name, conn=conn)
+    if not resolved_char.get("success"):
+        return resolved_char
+    character = resolved_char["character"]
+
+    resolved_obj = _resolve_usable_object(conn, character, object_name)
+    if not resolved_obj.get("success"):
+        return resolved_obj
+    obj = resolved_obj["object"]
+
+    category = (obj.get("category") or "").lower()
+    props = obj.get("properties") or {}
+
+    if category == "weapon" or attacking:
+        return _use_attack(conn, character, obj, target_name)
+    if category == "armor" and obj.get("equipped"):
         return {
             "success": False,
-            "error": "A weapon cannot be used on yourself.",
+            "error": (
+                f"'{obj['name']}' is armor: it protects while equipped, it is "
+                "not something to use on a target."
+            ),
         }
-    resolved = entities.resolve_character(target_name)
+    if category in ("potion", "consumable") or props.get("consumable"):
+        return _use_consumable(conn, character, obj, target_name)
+    return {
+        "success": False,
+        "error": (
+            f"Using '{object_name}' (category '{category}') has no supported "
+            "mechanical effect yet."
+        ),
+    }
+
+
+def _use_attack(conn, character, weapon, target_name):
+    """Any attack on another character, from use_object (the opening blow) or
+    combat() (every later one): open
+    COMBAT MODE if no fight is active, roll the attack and apply damage.
+    Improvised (non-weapon) objects deal half damage, and a defending target
+    takes half. Defeating a combatant ends the fight. Advancing the turn is
+    left to combat()."""
+    self_error = {"success": False, "error": "A character cannot attack themselves."}
+    if target_name.strip().lower() == "self":
+        return self_error
+    resolved = entities.resolve_character(target_name, conn=conn)
     if not resolved.get("success"):
         return resolved
     target = resolved["character"]
     if target["character_id"] == character["character_id"]:
-        return {"success": False, "error": "A weapon cannot be used on yourself."}
+        return self_error
 
-    damage = _damage_for_wielder(character)
-    new_hp = max(0, target["hp_current"] - damage)
-    defeated = new_hp == 0
+    weapon_name = weapon["name"]
+    state = _set_combat_active(conn, character, target, weapon_name) or {}
+    already_open = state.pop("already_open", False)
 
-    cursor = conn.cursor()
-    try:
-        # Lock the target row to avoid concurrent HP writes. Consume the
-        # locking read immediately (connector: no unread result sets).
-        database.execute_and_fetch_all(
-            cursor,
-            "SELECT hp_current FROM characters WHERE character_id = %s FOR UPDATE",
-            (target["character_id"],),
-        )
-        cursor.execute(
-            "UPDATE characters SET hp_current = %s, status = %s WHERE character_id = %s",
-            (new_hp, _status_for(new_hp), target["character_id"]),
-        )
-        cursor.execute(
-            "INSERT INTO character_notes (character_id, source, note) VALUES (%s, %s, %s)",
-            (
-                target["character_id"],
-                "combat",
-                f"Took {damage} damage from {character['name']}'s {weapon['name']}. "
-                f"HP {target['hp_current']} -> {new_hp}.",
-            ),
-        )
-        _note_all_combatants(conn, character["name"], weapon["name"], target["name"], damage)
-        state = _set_combat_active(conn, character, target, weapon["name"])
-    finally:
-        cursor.close()
+    hit, damage, rolls = _roll_attack(conn, weapon["properties"], target)
+    new_hp = target["hp_current"]
+    halved = []
+    if hit:
+        if (weapon["category"] or "").lower() != "weapon":
+            damage = max(MIN_HIT_DAMAGE, damage // 2)
+            halved.append("improvised weapon halved the damage")
+        if (state.get("defending") or "").strip().lower() == target["name"].strip().lower():
+            damage = (damage + 1) // 2
+            halved.append("defending halved the damage")
+            # A landed attack ends the defender's stance.
+            del state["defending"]
+            _write_combat_marker(conn, state)
+        new_hp = _apply_hp_txn(conn, target["character_id"], damage)
+        _note(conn, target["character_id"],
+              f"Took {damage} damage from {character['name']}'s {weapon_name}. "
+              f"HP {target['hp_current']} -> {new_hp}."
+              + (f" ({'; '.join(halved)})" if halved else ""))
+    if not already_open:
+        _note_all_combatants(conn, character["name"], weapon_name, target["name"], damage)
+    elif not hit:
+        _note(conn, target["character_id"],
+              f"{character['name']} attacked with {weapon_name} but missed.")
 
-    already = (state or {}).get("already_open")
-    turn = (state or {}).get("turn")
+    defeated = hit and new_hp == 0
+    # Defeating a bystander must not end a fight between two other characters.
+    ended = defeated and target["character_id"] in (
+        state.get("attacker_id"), state.get("defender_id"))
+    if ended:
+        reason = f"{target['name']} was defeated by {character['name']}"
+        _close_state(state, reason, conn)
+        _summary(conn, character["character_id"], target["character_id"],
+                 reason, actor_won=True)
+
+    message = f"{character['name']} attacks {target['name']} with {weapon_name}"
+    message += f" for {damage} damage." if hit else " but misses."
     if defeated:
-        return {
-            "success": True,
-            "effect": "attack",
-            "weapon": weapon["name"],
-            "attacker": character["name"],
-            "target": target["name"],
-            "damage": damage,
-            "target_hp_current": new_hp,
-            "target_hp_max": target["hp_max"],
-            "target_defeated": True,
-            "combat": _combat_status_dict(character["name"], target["name"], ended=True),
-            "message": (
-                f"{character['name']} attacks {target['name']} with a {weapon['name']} "
-                f"for {damage} damage — {target['name']} is defeated."
-            ),
-        }
-    if already:
-        opening = ""
-    else:
-        opening = f" Combat begins — {turn}'s turn."
+        message += f" {target['name']} is defeated."
+        if ended:
+            message += " Combat ends."
+    elif not already_open:
+        message += f" Combat begins — {target['name']}'s turn."
     return {
         "success": True,
         "effect": "attack",
-        "weapon": weapon["name"],
+        "weapon": weapon_name,
         "attacker": character["name"],
         "target": target["name"],
+        "hit": hit,
         "damage": damage,
+        "rolls": rolls,
         "target_hp_current": new_hp,
         "target_hp_max": target["hp_max"],
-        "target_defeated": False,
-        "combat": _combat_status_dict(character["name"], target["name"], ended=False),
-        "message": (
-            f"{character['name']} attacks {target['name']} with a {weapon['name']} "
-            f"for {damage} damage.{opening}"
-        ),
+        "target_defeated": defeated,
+        "combat": _combat_status_dict(
+            character["name"], state.get("turn") or target["name"], ended=ended),
+        "message": message,
     }
 
 
@@ -217,6 +288,7 @@ def _status_for(hp_current):
 
 def _note_all_combatants(conn, attacker_name, weapon_name, target_name, damage):
     """Record the opening blow in both combatants' notes."""
+    outcome = f"for {damage} damage" if damage else "but missed"
     cursor = conn.cursor()
     try:
         rows = database.execute_and_fetch_all(
@@ -232,113 +304,11 @@ def _note_all_combatants(conn, attacker_name, weapon_name, target_name, damage):
                     character_id,
                     "combat",
                     f"Combat began in the current location: {attacker_name} attacked "
-                    f"{target_name} with a {weapon_name} for {damage} damage.",
+                    f"{target_name} with {weapon_name} {outcome}.",
                 ),
             )
     finally:
         cursor.close()
-
-
-def _use_unarmed(conn, character, target_name):
-    """Unarmed (fists/hands) attack: roll hit chance from Dexterity and
-    damage from Strength, then enter combat mode exactly like a weapon attack."""
-    if target_name.strip().lower() == "self":
-        return {"success": False, "error": "A character cannot attack themselves unarmed."}
-    resolved = entities.resolve_character(target_name)
-    if not resolved.get("success"):
-        return resolved
-    target = resolved["character"]
-    if target["character_id"] == character["character_id"]:
-        return {"success": False, "error": "A character cannot attack themselves unarmed."}
-
-    hit, damage = _unarmed_roll(character)
-    if not hit:
-        _note_all_combatants(conn, character["name"], "fists", target["name"], 0)
-        state = _set_combat_active(conn, character, target, "fists")
-        already = (state or {}).get("already_open")
-        opening = "" if already else f" Combat begins — {target['name']}'s turn."
-        return {
-            "success": True,
-            "effect": "attack",
-            "weapon": "fists",
-            "attacker": character["name"],
-            "target": target["name"],
-            "hit": False,
-            "damage": 0,
-            "target_hp_current": target["hp_current"],
-            "target_hp_max": target["hp_max"],
-            "target_defeated": False,
-            "combat": _combat_status_dict(character["name"], target["name"], ended=False),
-            "message": (
-                f"{character['name']} swings {character['name']}'s fists at {target['name']} "
-                f"but misses.{opening}"
-            ),
-        }
-
-    new_hp = max(0, target["hp_current"] - damage)
-    defeated = new_hp == 0
-    cursor = conn.cursor()
-    try:
-        database.execute_and_fetch_all(
-            cursor,
-            "SELECT hp_current FROM characters WHERE character_id = %s FOR UPDATE",
-            (target["character_id"],),
-        )
-        cursor.execute(
-            "UPDATE characters SET hp_current = %s, status = %s WHERE character_id = %s",
-            (new_hp, _status_for(new_hp), target["character_id"]),
-        )
-        cursor.execute(
-            "INSERT INTO character_notes (character_id, source, note) VALUES (%s, %s, %s)",
-            (
-                target["character_id"],
-                "combat",
-                f"Took {damage} damage from {character['name']}'s fists. "
-                f"HP {target['hp_current']} -> {new_hp}.",
-            ),
-        )
-    finally:
-        cursor.close()
-    _note_all_combatants(conn, character["name"], "fists", target["name"], damage)
-    state = _set_combat_active(conn, character, target, "fists")
-    already = (state or {}).get("already_open")
-    opening = "" if already else f" Combat begins — {target['name']}'s turn."
-
-    if defeated:
-        return {
-            "success": True,
-            "effect": "attack",
-            "weapon": "fists",
-            "attacker": character["name"],
-            "target": target["name"],
-            "hit": True,
-            "damage": damage,
-            "target_hp_current": new_hp,
-            "target_hp_max": target["hp_max"],
-            "target_defeated": True,
-            "combat": _combat_status_dict(character["name"], target["name"], ended=True),
-            "message": (
-                f"{character['name']} knocks {target['name']} out with a brutal punch for "
-                f"{damage} damage — {target['name']} is defeated."
-            ),
-        }
-    return {
-        "success": True,
-        "effect": "attack",
-        "weapon": "fists",
-        "attacker": character["name"],
-        "target": target["name"],
-        "hit": True,
-        "damage": damage,
-        "target_hp_current": new_hp,
-        "target_hp_max": target["hp_max"],
-        "target_defeated": False,
-        "combat": _combat_status_dict(character["name"], target["name"], ended=False),
-        "message": (
-            f"{character['name']} lands a punch on {target['name']} for {damage} damage."
-            f"{opening}"
-        ),
-    }
 
 
 def _combat_status_dict(attacker, target, ended):
@@ -350,11 +320,19 @@ def _combat_status_dict(attacker, target, ended):
 
 
 def _use_consumable(conn, character, obj, target_name):
-    if target_name.strip().lower() not in ("self", character["name"]):
+    if target_name.strip().lower() not in ("self", character["name"].lower()):
         return {
             "success": False,
             "error": f"'{obj['name']}' can only be used on self right now.",
         }
+
+    # Non-transferable copies (the Barmaid's bar stock) are never used up.
+    if _non_transferable(obj):
+        return {
+            "success": False,
+            "error": f"{character['name']}'s {obj['name']} is non-transferable and cannot be consumed.",
+        }
+    props = obj["properties"]
 
     cursor = conn.cursor()
     try:
@@ -367,29 +345,24 @@ def _use_consumable(conn, character, obj, target_name):
         # Transformation consumable (e.g. Glass of Beer): drinking removes the
         # item entirely and leaves the object named by its "becomes" property
         # (an Empty Glass) in the drinker's inventory. No healing involved.
-        becomes = str(obj.get("properties", {}).get("becomes", "") or "").strip()
+        becomes = str(props.get("becomes") or "").strip()
         if becomes:
-            quantity = entities.get_quantity(
-                character["inventory_id"], obj["object_id"], conn=conn)
-            if quantity < 1:
-                return {"success": False, "error": f"{character['name']} does not have '{obj['name']}'."}
-            transformed = _transform_consumed(conn, cursor, character, obj, becomes)
-            return transformed
+            return _transform_consumed(
+                conn, cursor, character, obj, becomes, obj["instance_id"])
 
-        # Healing potions heal a fixed, Python-defined amount.
-        heal_amount = int(obj.get("properties", {}).get("heal", 0) or 0)
-        if heal_amount <= 0:
-            # Default rule: a plain consumable restores 5 HP.
-            heal_amount = 5
-        new_hp = min(character["hp_max"], character["hp_current"] + heal_amount)
-        healed = new_hp - character["hp_current"]
+        # Otherwise its "health" property heals (up to maximum HP) or, when
+        # negative, harms. Without that property HP does not change.
+        new_hp = max(0, min(character["hp_max"],
+                            character["hp_current"] + _int_property(props, "health")))
+        change = new_hp - character["hp_current"]
 
         cursor.execute(
-            "UPDATE characters SET hp_current = %s WHERE character_id = %s",
-            (new_hp, character["character_id"]),
+            "UPDATE characters SET hp_current = %s, status = %s WHERE character_id = %s",
+            (new_hp, _status_for(new_hp) if change < 0 else character["status"],
+             character["character_id"]),
         )
-        # Consume one unit of the quantity.
-        _consume_quantity(conn, character["inventory_id"], obj["object_id"])
+        # Nothing is left behind: one unit simply disappears.
+        _consume_quantity(conn, character["inventory_id"], obj["instance_id"])
         cursor.execute(
             "INSERT INTO character_notes (character_id, source, note) VALUES (%s, %s, %s)",
             (
@@ -405,27 +378,28 @@ def _use_consumable(conn, character, obj, target_name):
         "success": True,
         "effect": "consume",
         "object": obj["name"],
-        "healed": healed,
+        "healed": max(0, change),
+        "damage": max(0, -change),
         "hp_current": new_hp,
         "hp_max": character["hp_max"],
-        "message": f"{character['name']} consumes {obj['name']} and recovers {healed} HP.",
+        "message": (f"{character['name']} consumes {obj['name']}"
+                    + (f" and recovers {change} HP." if change > 0
+                       else f" and loses {-change} HP." if change < 0
+                       else ". It has no effect on HP.")
+                    + (f" {character['name']} is defeated." if change < 0 and new_hp == 0
+                       else "")),
     }
 
 
-def _transform_consumed(conn, cursor, character, obj, becomes_name):
-    """Consume one unit of the object definition and ADD the transformed
+def _transform_consumed(conn, cursor, character, obj, becomes_name, instance_id):
+    """Consume one unit of the held instance and ADD the transformed
     object (by definition name) to the character's inventory."""
     transformed = entities.resolve_object_definition(becomes_name, conn=conn)
     if not transformed.get("success"):
         return transformed  # definition misconfigured: fail cleanly
 
-    quantity = entities.get_quantity(
-        character["inventory_id"], obj["object_id"], conn=conn)
-    if quantity < 1:
-        return {"success": False, "error": f"{character['name']} does not have '{obj['name']}'."}
-
-    # Remove exactly one unit of the consumed definition...
-    _consume_quantity(conn, character["inventory_id"], obj["object_id"])
+    # Remove exactly one unit of the consumed instance...
+    _consume_quantity(conn, character["inventory_id"], instance_id)
     # ...and add the transformed item.
     dest_inst = _add_to_inventory(cursor, character["inventory_id"], transformed["object"]["object_id"])
 
@@ -481,30 +455,20 @@ def _add_to_inventory(cursor, inventory_id, object_id):
     return new_instance
 
 
-def _consume_quantity(conn, inventory_id, object_id):
-    """Decrement quantity by one for an object definition in an inventory.
-
-    Sums across ALL instances of the object in that inventory (generated goods
-    like purchased beer create fresh instance rows), decrementing the instance
-    that holds the quantity; deletes the row when it reaches zero.
-    """
+def _consume_quantity(conn, inventory_id, instance_id):
+    """Decrement an instance's quantity by one in an inventory, deleting the
+    row when it reaches zero."""
     cursor = conn.cursor()
     try:
         rows = database.execute_and_fetch_all(
             cursor,
-            "SELECT ic.instance_id, ic.quantity FROM inventory_contents ic "
-            "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
-            "WHERE ic.inventory_id = %s AND oi.object_id = %s FOR UPDATE",
-            (inventory_id, object_id),
+            "SELECT quantity FROM inventory_contents "
+            "WHERE inventory_id = %s AND instance_id = %s FOR UPDATE",
+            (inventory_id, instance_id),
         )
-        target = None
-        for instance_id, quantity in rows:
-            if quantity >= 1:
-                target = (instance_id, quantity)
-                break
-        if target is None:
+        if not rows:
             return
-        instance_id, quantity = target
+        quantity = rows[0][0]
         if quantity <= 1:
             cursor.execute(
                 "DELETE FROM inventory_contents WHERE inventory_id = %s AND instance_id = %s",
@@ -734,6 +698,19 @@ def _set_combat_active(conn, character, target, weapon_name):
     return state
 
 
+def _active_fight(conn):
+    """The active fight's state, or None. Unlike _read_combat_state_txn this
+    never creates the marker, so it is safe to call outside combat."""
+    loc = entities.resolve_location()
+    marker = entities.resolve_object_definition(COMBAT_TRACKER_NAME, conn=conn)
+    if not loc.get("success") or not marker.get("success"):
+        return None
+    instance = entities.get_instance(
+        loc["location"]["inventory_id"], marker["object"]["object_id"], conn=conn)
+    state = instance["properties_override"] if instance else {}
+    return state if state.get("fight") == "active" else None
+
+
 def _read_combat_state_txn(conn):
     """Read the fight state using an existing transaction connection."""
     loc = entities.resolve_location()
@@ -799,7 +776,8 @@ def combat_move(character=None, action="attack", weapon=None, target=None):
     action:
       'attack'    — strike the target with `weapon` (object name, or 'fists'
                     for unarmed). Any inventory object can be used as an
-                    improvised weapon; weapons get full Strength damage.
+                    improvised weapon at half damage. Runs through
+                    use_object, so the actor must be carrying it.
       'defend'    — brace for the next blow; incoming damage is halved
                     (rounded up) until the defender's next move.
       'flee'      — this character runs from the fight; it ends.
@@ -821,7 +799,7 @@ def combat_move(character=None, action="attack", weapon=None, target=None):
         if not state or state.get("fight") != "active":
             raise _CombatEnded("No active combat in the current location.")
 
-        actor_id, actor_name, actor = _resolve_actor(conn, character, state)
+        actor_id, actor_name = _resolve_actor(conn, character, state)
         other_id = _opponent_id(state, actor_id)
         other_name = _character_name_by_id(other_id)
         in_turn = (state.get("turn") or "").strip().lower() == actor_name.strip().lower()
@@ -847,39 +825,25 @@ def combat_move(character=None, action="attack", weapon=None, target=None):
         # --- attack ---
         if not weapon:
             raise _CombatEnded("action='attack' requires a weapon (object name or 'fists').")
-        target_name = target or other_name
-        target_resolved = entities.resolve_character(target_name, conn=conn)
-        if not target_resolved.get("success"):
-            raise database.DatabaseError(target_resolved["error"])
-        target_char = target_resolved["character"]
-        if target_char["character_id"] == actor_id:
-            raise _CombatEnded("A character cannot attack themselves in combat.")
-
-        result = _resolve_attack(conn, state, actor, weapon.strip(), target_char)
+        for name, field in ((weapon, "weapon"), (target or other_name, "target")):
+            valid = entities.validate_identifier(name, field)
+            if not valid["success"]:
+                return valid
+        result = _use_object(conn, actor_name, weapon, target or other_name,
+                             attacking=True)
         if not result.get("success"):
-            return result
-        if result.get("target_defeated"):
-            _close_state(state, f"{target_char['name']} was defeated", conn)
-            _summary(conn, actor_id, target_char["character_id"],
-                     f"{target_char['name']} was defeated by {actor['name']}",
-                     actor_won=True)
-            return {"success": True, "in_combat": False, "turn": None,
-                    "message": result["message"] + " Combat ends."}
+            return result  # a rejected move does not use up the turn
+
+        payload = {key: result[key] for key in (
+            "success", "effect", "weapon", "target", "hit", "damage", "rolls",
+            "target_hp_current", "target_defeated", "message")}
+        if result["combat"]["ended"]:
+            return {**payload, "in_combat": False, "turn": None}
 
         previous_turn = (state.get("turn") or "").strip()
-        state["turn"] = other_name
-        _write_combat_marker(conn, state)
-        payload = {
-            "success": True,
-            "in_combat": True,
-            "turn": other_name,
-            "effect": "attack",
-            "weapon": result["weapon"],
-            "damage": result.get("damage", 0),
-            "target_hp_current": result.get("target_hp_current"),
-            "target_defeated": False,
-            "message": result["message"],
-        }
+        # Re-read: the attack may have ended the target's defensive stance.
+        _set_turn_state(_read_combat_state_txn(conn), other_name, conn)
+        payload.update(in_combat=True, turn=other_name)
         if not in_turn:
             payload["out_of_turn"] = True
             payload["message"] += f" (Note: it was {previous_turn}'s turn.)"
@@ -903,86 +867,7 @@ def _resolve_actor(conn, character, state):
     if not resolved.get("success"):
         raise database.DatabaseError(resolved["error"])
     c = resolved["character"]
-    return c["character_id"], c["name"], c
-
-
-def _resolve_attack(conn, state, actor, weapon_name, target):
-    """Resolve one attack from `actor` to `target`. Handles weapons (full
-    Strength damage, always hits), fists (Dexterity hit roll), and improvised
-    objects (improvised: always hits, reduced damage). Applies defending
-    halving, HP updates, and notes. Returns a use_object-style result dict."""
-    target_id = target["character_id"]
-    lowered = weapon_name.lower()
-    notes = []
-
-    if lowered in UNARMED_NAMES:
-        hit, damage = _unarmed_roll(actor)
-        label = "fists"
-    else:
-        obj_res = entities.resolve_object_definition(weapon_name, conn=conn)
-        if not obj_res.get("success"):
-            raise database.DatabaseError(obj_res["error"])
-        obj = obj_res["object"]
-        category = (obj.get("category") or "").lower()
-        if category == "weapon":
-            hit, damage, label = True, _damage_for_wielder(actor), obj["name"]
-        else:
-            # Improvised weapon: throwing a glass, bludgeoning with armor...
-            hit = True
-            damage = max(1, _damage_for_wielder(actor) // 2)
-            label = obj["name"]
-
-    defending = (state.get("defending") or "").strip().lower()
-    is_defending_target = defending == target["name"].strip().lower()
-    if is_defending_target and damage:
-        damage = (damage + 1) // 2
-        notes.append("defending halved the damage")
-
-    if not hit:
-        _note(conn, target_id, f"{actor['name']} attacked with {label} but missed.")
-        return {
-            "success": True, "effect": "attack", "weapon": label,
-            "hit": False, "damage": 0,
-            "target_hp_current": target["hp_current"],
-            "target_hp_max": target["hp_max"], "target_defeated": False,
-            "message": (f"{actor['name']} attacks {target['name']} with {label} "
-                        f"but misses."),
-        }
-
-    new_hp = _apply_hp_txn(conn, target_id, damage)
-    hp_note = (f"Took {damage} damage from {actor['name']}'s {label}. "
-               f"HP -> {new_hp}.")
-    if notes:
-        hp_note += " (" + "; ".join(notes) + ")"
-    _note(conn, target_id, hp_note)
-    # A landed attack ends the defender's stance: clear 'defending' from the
-    # persisted marker state (the caller re-persists turn order afterwards).
-    if is_defending_target:
-        import json as _json
-        state.pop("defending", None)
-        loc = entities.resolve_location(conn=conn)
-        if loc.get("success"):
-            object_id = _combat_marker_object_id(conn=conn)
-            marker_id = _combat_marker_instance(
-                conn, loc["location"]["inventory_id"], object_id)
-            cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    "UPDATE object_instances SET properties_override = %s "
-                    "WHERE instance_id = %s",
-                    (_json.dumps(state), marker_id))
-            finally:
-                cursor.close()
-
-    return {
-        "success": True, "effect": "attack", "weapon": label,
-        "hit": True, "damage": damage,
-        "target_hp_current": new_hp,
-        "target_hp_max": target["hp_max"],
-        "target_defeated": new_hp == 0,
-        "message": (f"{actor['name']} attacks {target['name']} with {label} "
-                    f"for {damage} damage (HP {new_hp})."),
-    }
+    return c["character_id"], c["name"]
 
 
 def combat_flee(character_name):

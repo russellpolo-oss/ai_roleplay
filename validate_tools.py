@@ -10,6 +10,7 @@ Run:  python validate_tools.py
 import inspect
 import json
 import sys
+from unittest import mock
 
 from mysql.connector import Error as MySQLError
 
@@ -65,7 +66,7 @@ def check_signatures():
         "inspect_entity": ["entity"],
         "interact": ["npc_identifier", "action", "new_mood", "new_mood_intensity"],
         "use_object": ["character", "object", "target"],
-        "transfer_item": ["object", "source", "destination", "price"],
+        "transfer_item": ["object", "source", "destination", "price", "quantity"],
         "combat": ["character", "action", "weapon", "target"],
     }
     for name, params in expected_params.items():
@@ -114,7 +115,7 @@ def check_tool_definitions():
         # Type checks
         type_checks = {
             "interact": {"new_mood_intensity": "integer"},
-            "transfer_item": {"price": "integer"},
+            "transfer_item": {"price": "integer", "quantity": "integer"},
         }
         for prop, expected_type in type_checks.get(name, {}).items():
             actual = props.get(prop, {}).get("type")
@@ -176,6 +177,13 @@ def _quantity(char_name, obj_name, conn=None):
     inv = char["character"]["inventory_id"]
     oid = obj["object"]["object_id"]
     return entities.get_quantity(inv, oid, conn) if conn else entities.get_quantity(inv, oid)
+
+
+def _held(char_name, obj_name, conn=None):
+    """The items a character holds that match a name, label or note."""
+    char = entities.resolve_character(char_name, conn=conn)["character"]
+    return entities.match_objects(
+        entities.objects_in_inventory(char["inventory_id"], conn=conn), obj_name)
 
 
 def check_starting_world():
@@ -460,6 +468,298 @@ def check_beer_consumption():
     return ok, "; ".join(problems) if problems else "beer consumption transforms into Empty Glass"
 
 
+def check_potion():
+    """Thorin's Potion heals by its instance's "health" property, never above
+    maximum HP, and disappears once used."""
+    def _op(conn):
+        problems = []
+        thorin = entities.resolve_character("Thorin", conn=conn)["character"]
+        held = _held("Thorin", "Healing potion", conn)
+        if len(held) != 1 or held[0]["properties_override"] != {"health": 5}:
+            raise _RollbackOuter([f"Thorin's starting healing potion is wrong: {held}"])
+        held = held[0]
+        carried_before = {o["instance_id"] for o in entities.objects_in_inventory(
+            thorin["inventory_id"], conn=conn)}
+
+        # (health on the instance, starting HP, target, expected HP); max is 40
+        for health, start, target, expected in [
+            (5, 30, "self", 35), (5, 38, "Thorin", 40), (7, 10, "self", 17),
+        ]:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE characters SET hp_current = %s WHERE name = 'Thorin'", (start,))
+            cursor.execute("UPDATE object_instances SET properties_override = %s "
+                           "WHERE instance_id = %s",
+                           (json.dumps({"health": health}), held["instance_id"]))
+            cursor.execute("INSERT IGNORE INTO inventory_contents VALUES (%s, %s, 1)",
+                           (thorin["inventory_id"], held["instance_id"]))
+            cursor.close()
+            res = game_tools.use_object("Thorin", "Healing potion", target)
+            hp = entities.resolve_character("Thorin", conn=conn)["character"]["hp_current"]
+            if (hp, res.get("healed")) != (expected, expected - start):
+                problems.append(f"health {health} from {start} HP: expected {expected}, "
+                                f"got {hp}: {res}")
+            carried = {o["instance_id"] for o in entities.objects_in_inventory(
+                thorin["inventory_id"], conn=conn)}
+            if carried != carried_before - {held["instance_id"]}:
+                problems.append(f"inventory after use: {sorted(carried)}")
+        if game_tools.use_object("Thorin", "Healing potion", "self").get("success"):
+            problems.append("used a Potion he no longer has")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    if problems is None:
+        return False, "potion check produced no result"
+    return not problems, "; ".join(problems) if problems else \
+        "potion heals up to max HP and disappears"
+
+
+def check_beer_vs_potion():
+    """A wounded character is not healed by beer, nor by a consumable without
+    a "health" property, but is healed by the healing potion."""
+    def _op(conn):
+        problems = []
+
+        def hp():
+            return entities.resolve_character("Thorin", conn=conn)["character"]["hp_current"]
+
+        def execute(sql, params=()):
+            cursor = conn.cursor()
+            cursor.execute(sql, params)
+            cursor.close()
+
+        execute("UPDATE characters SET hp_current = 20 WHERE name = 'Thorin'")
+        game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1)
+        beer = game_tools.use_object("Thorin", "Glass of Beer", "self")
+        if not beer.get("success") or hp() != 20:
+            problems.append(f"after beer: HP {hp()}, expected 20: {beer}")
+        potion = game_tools.use_object("Thorin", "Healing potion", "self")
+        if not potion.get("success") or hp() != 25:
+            problems.append(f"after potion: HP {hp()}, expected 25: {potion}")
+
+        # A plain consumable (no "health", no "becomes") heals nothing.
+        thorin = entities.resolve_character("Thorin", conn=conn)["character"]
+        object_id = entities.resolve_object_definition("Potion", conn=conn)["object"]["object_id"]
+        execute("INSERT INTO object_instances (object_id, notes) VALUES (%s, 'Plain tonic')", (object_id,))
+        execute("INSERT INTO inventory_contents VALUES (%s, LAST_INSERT_ID(), 1)",
+                (thorin["inventory_id"],))
+        plain = game_tools.use_object("Thorin", "Plain tonic", "self")
+        if not plain.get("success") or plain.get("healed") != 0 or hp() != 25:
+            problems.append(f"plain consumable: HP {hp()}, expected 25: {plain}")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    if problems is None:
+        return False, "beer/potion check produced no result"
+    return not problems, "; ".join(problems) if problems else \
+        "wounded Thorin: beer +0 HP, healing potion +5 HP"
+
+
+def check_different_potions():
+    """Two different Potions in one inventory: they are listed under distinct
+    names, a bare "Potion" is refused, and each can be named precisely."""
+    problems = []
+    healing, poison = _held("Thorin", "Healing potion"), _held("Thorin", "Poison")
+    if len(healing) != 1 or len(poison) != 1:
+        return False, f"seed should give Thorin a healing potion and a poison: {healing} {poison}"
+    labels = [healing[0]["label"], poison[0]["label"]]
+
+    location = game_tools.get_location()
+    thorin = next(c for c in location["characters"] if c["name"] == "Thorin")
+    listed = [o["name"] for o in thorin["carried_objects"] if o["name"].startswith("Potion")]
+    if sorted(listed) != sorted(labels) or len(set(labels)) != 2:
+        problems.append(f"get_location lists {listed}, expected {labels}")
+
+    both = game_tools.inspect_entity("Potion")
+    if sorted(e.get("notes") for e in both.get("entities", [])) != ["Healing potion", "Poison"]:
+        problems.append(f"inspecting 'Potion' did not show both: {both}")
+    for name, note in ((labels[0], "Healing potion"), (labels[1], "Poison"), ("poison", "Poison")):
+        one = game_tools.inspect_entity(name)
+        if one.get("entity", {}).get("notes") != note:
+            problems.append(f"inspecting {name!r}: {one}")
+
+    def _op(conn):
+        def hp():
+            return entities.resolve_character("Thorin", conn=conn)["character"]["hp_current"]
+
+        def set_hp(value):
+            cursor = conn.cursor()
+            cursor.execute("UPDATE characters SET hp_current = %s WHERE name = 'Thorin'", (value,))
+            cursor.close()
+
+        set_hp(30)
+        for label, res in (
+            ("use", game_tools.use_object("Thorin", "Potion", "self")),
+            ("transfer", game_tools.transfer_item("Potion", "Thorin", "Knight")),
+        ):
+            if res.get("success") or sorted(res.get("candidates", [])) != sorted(labels):
+                problems.append(f"{label} of a bare 'Potion' was not refused as ambiguous: {res}")
+        if hp() != 30 or len(_held("Thorin", "Potion", conn)) != 2:
+            problems.append("a refused 'Potion' changed state")
+
+        game_tools.transfer_item(labels[1], "Thorin", "Knight")
+        got = _held("Knight", "Potion", conn)
+        if [o["notes"] for o in got] != ["Poison"]:
+            problems.append(f"transferring {labels[1]} gave the Knight {got}")
+        game_tools.transfer_item("Potion", "Knight", "Thorin")  # his only one
+
+        res = game_tools.use_object("Thorin", labels[1], "self")
+        if hp() != 25 or res.get("damage") != 5 or _held("Thorin", "Poison", conn):
+            problems.append(f"poison: HP {hp()}, expected 25: {res}")
+        # Only one kind is left, so the plain name is enough again.
+        res = game_tools.use_object("Thorin", "Potion", "self")
+        if hp() != 30 or _held("Thorin", "Potion", conn):
+            problems.append(f"last potion: HP {hp()}, expected 30: {res}")
+        raise _RollbackOuter(None)
+
+    _rollback_outer(_op)
+
+    def _lethal(conn):
+        cursor = conn.cursor()
+        cursor.execute("UPDATE characters SET hp_current = 3 WHERE name = 'Thorin'")
+        cursor.close()
+        res = game_tools.use_object("Thorin", "Poison", "self")
+        after = entities.resolve_character("Thorin", conn=conn)["character"]
+        raise _RollbackOuter((after["hp_current"], after["status"], res.get("damage")))
+
+    lethal = _rollback_outer(_lethal)
+    if lethal != (0, "defeated", 3):
+        problems.append(f"poison at 3 HP gave (HP, status, damage) {lethal}")
+    return not problems, "; ".join(problems) if problems else \
+        "each potion can be listed, inspected, used and transferred by name"
+
+
+def check_bar_stock_not_consumable():
+    """The Barmaid cannot drink her non-transferable beer, but can drink an
+    ordinary beer given to her, and still has stock to sell afterwards."""
+    def _op(conn):
+        problems = []
+
+        def held():
+            return tuple(_quantity("Barmaid", o, conn) for o in ("Glass of Beer", "Empty Glass"))
+
+        res = game_tools.use_object("Barmaid", "Glass of Beer", "self")
+        if res.get("success") or "cannot be consumed" not in res.get("error", ""):
+            problems.append(f"the Barmaid drank her stock: {res}")
+        if held() != (1, 0):
+            problems.append(f"after the refusal she holds (beer, glass) {held()}")
+
+        game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1)
+        game_tools.transfer_item("Glass of Beer", "Thorin", "Barmaid")
+        res = game_tools.use_object("Barmaid", "Glass of Beer", "self")
+        if not res.get("success") or held() != (1, 1):
+            problems.append(f"gifted beer: holds (beer, glass) {held()}: {res}")
+        res = game_tools.use_object("Barmaid", "Glass of Beer", "self")
+        if res.get("success"):
+            problems.append("she drank her stock after the gifted beer")
+        res = game_tools.transfer_item("Glass of Beer", "Barmaid", "Knight", 1)
+        if not res.get("success"):
+            problems.append(f"she can no longer sell beer: {res}")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    if problems is None:
+        return False, "bar stock check produced no result"
+    return not problems, "; ".join(problems) if problems else \
+        "non-transferable beer cannot be drunk; a gifted one can"
+
+
+def check_no_duplication():
+    """Only buying a generate_on_sale item creates a new one (unflagged, the
+    seller keeps the master). Every other transfer moves the item, and gold is
+    never created or lost."""
+    beer, gold = "Glass of Beer", "Gold Pieces"
+    names = ("Thorin", "Knight", "Barmaid")
+    # label: (transfers, beers held, gold held, holders of the flagged beer)
+    scenarios = {
+        "Thorin buys": ([(beer, "Barmaid", "Thorin", 1)],
+                        (1, 0, 1), (9, 100, 1), ["Barmaid"]),
+        "Knight buys": ([(beer, "Barmaid", "Knight", 1)],
+                        (0, 1, 1), (10, 99, 1), ["Barmaid"]),
+        "Thorin buys two": ([(beer, "Barmaid", "Thorin", 1)] * 2,
+                            (2, 0, 1), (8, 100, 2), ["Barmaid"]),
+        "buys two, gifts one": ([(beer, "Barmaid", "Thorin", 1)] * 2
+                                + [(beer, "Thorin", "Knight")],
+                                (1, 1, 1), (8, 100, 2), ["Barmaid"]),
+        "gifts beer back, takes one": ([(beer, "Barmaid", "Thorin", 1),
+                                        (beer, "Thorin", "Barmaid"),
+                                        (beer, "Barmaid", "Knight")],
+                                       (0, 1, 1), (9, 100, 1), ["Barmaid"]),
+        "buys 3 at once, gifts 1": ([(beer, "Barmaid", "Thorin", 1, 3),
+                                     (beer, "Thorin", "Knight")],
+                                    (2, 1, 1), (7, 100, 3), ["Barmaid"]),
+        "gifts across two stacks": ([(beer, "Barmaid", "Thorin", 1, 2)] * 2
+                                    + [(beer, "Thorin", "Knight", None, 3)],
+                                    (1, 3, 1), (6, 100, 4), ["Barmaid"]),
+        "gives 1 gold": ([(gold, "Thorin", "Knight")],
+                         (0, 0, 1), (9, 101, 0), ["Barmaid"]),
+        "gives all gold": ([(gold, "Thorin", "Knight", None, 10)],
+                           (0, 0, 1), (0, 110, 0), ["Barmaid"]),
+    }
+    problems = []
+    for label, (transfers, beers, golds, masters) in scenarios.items():
+        def _op(conn):
+            results = [game_tools.transfer_item(*args) for args in transfers]
+            flagged = [
+                r[0] for r in entities._fetch(
+                    conn, "SELECT c.name FROM characters c "
+                    "JOIN inventory_contents ic ON ic.inventory_id = c.inventory_id "
+                    "JOIN object_instances oi ON oi.instance_id = ic.instance_id "
+                    "WHERE oi.properties_override LIKE '%generate_on_sale%'", ())]
+            shared = entities._fetch(
+                conn, "SELECT instance_id FROM inventory_contents "
+                "GROUP BY instance_id HAVING COUNT(*) > 1", ())
+            raise _RollbackOuter((
+                all(r.get("success") for r in results),
+                tuple(_quantity(n, beer, conn) for n in names),
+                tuple(_quantity(n, gold, conn) for n in names), flagged, shared))
+
+        got = _rollback_outer(_op)
+        if got != (True, beers, golds, masters, []):
+            problems.append(f"{label}: (ok, beers, gold, master, shared) = {got}, "
+                            f"expected {(True, beers, golds, masters, [])}")
+
+    # Rejected quantities change nothing.
+    before = _snapshot_state()
+    for args in ((gold, "Thorin", "Knight", None, 11), (beer, "Barmaid", "Thorin", 1, 11),
+                 ("Dagger", "Thorin", "Knight", None, 2), (gold, "Thorin", "Knight", None, 0),
+                 (gold, "Thorin", "Knight", None, -1), (gold, "Thorin", "Knight", None, True),
+                 (gold, "Thorin", "Knight", None, "2")):
+        res = game_tools.transfer_item(*args)
+        if res.get("success"):
+            problems.append(f"transfer_item{args} accepted: {res}")
+    if _snapshot_state() != before:
+        problems.append("a rejected quantity changed state")
+
+    # Splitting a stack copies the item's own properties to the split-off unit.
+    def _split(conn):
+        cursor = conn.cursor()
+        cursor.execute("UPDATE inventory_contents ic JOIN object_instances oi "
+                       "USING (instance_id) JOIN objects o USING (object_id) "
+                       "SET ic.quantity = 2 WHERE oi.notes = 'Healing potion'")
+        cursor.close()
+        game_tools.transfer_item("Healing potion", "Thorin", "Knight")
+        held = [o for n in ("Thorin", "Knight") for o in _held(n, "Healing potion", conn)]
+        raise _RollbackOuter((
+            [o["quantity"] for o in held], [o["properties_override"] for o in held]))
+
+    split = _rollback_outer(_split)
+    if split != ([1, 1], [{"health": 5}, {"health": 5}]):
+        problems.append(f"splitting a stack of 2 potions gave {split}")
+
+    # A transferred item keeps its own properties.
+    def _potion(conn):
+        game_tools.transfer_item("Healing potion", "Thorin", "Knight")
+        knight = entities.resolve_character("Knight", conn=conn)["character"]
+        object_id = entities.resolve_object_definition("Potion", conn=conn)["object"]["object_id"]
+        held = entities.get_instance(knight["inventory_id"], object_id, conn=conn)
+        raise _RollbackOuter((held or {}).get("properties_override"))
+
+    if _rollback_outer(_potion) != {"health": 5}:
+        problems.append("a gifted potion lost its healing property")
+    return not problems, "; ".join(problems) if problems else \
+        "only buying generated goods creates an item; gifts and gold move"
+
+
 def check_armor_rule():
     """A character can only carry one armor: Thorin (Leather Armor) may not
     take the Knight's Plate Armor; after dropping the leather he may."""
@@ -555,22 +855,52 @@ def check_drop_to_room():
     return ok, "; ".join(problems) if problems else "drop-to-room moves item to location inventory"
 
 
-def check_looting_no_price():
-    """Transferring a generate_on_sale item WITHOUT a price is a free
-    transfer (loot), not a purchase — no merchant price lookup."""
+def check_looting():
+    """Without a price: the Barmaid's non-transferable beer cannot be taken,
+    even from a defeated Barmaid, but ordinary items can be looted. Buying
+    beer copies the object definition, not her instance's attributes."""
     def _op(conn):
+        problems = []
+
+        def execute(sql):
+            cursor = conn.cursor()
+            cursor.execute(sql)
+            cursor.close()
+
+        execute("UPDATE characters SET hp_current = 0, status = 'defeated' "
+                "WHERE name IN ('Barmaid', 'Knight')")
         res = game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin")
-        qty = _quantity("Thorin", "Glass of Beer", conn)
-        raise _RollbackOuter({"res": res, "qty": qty})
+        if res.get("success") or "only be purchased" not in res.get("error", ""):
+            problems.append(f"the Barmaid's beer was taken for free: {res}")
+        if (_quantity("Barmaid", "Glass of Beer", conn),
+                _quantity("Thorin", "Glass of Beer", conn)) != (1, 0):
+            problems.append("the refused loot moved a beer")
+        res = game_tools.transfer_item("Sword", "Knight", "Thorin")
+        if not res.get("success") or _quantity("Thorin", "Sword", conn) != 1:
+            problems.append(f"looting the Knight's Sword failed: {res}")
 
-    box = _rollback_outer(_op)
-    if not box:
+        execute("UPDATE object_instances oi JOIN objects o USING (object_id) SET "
+                "oi.condition_value = 40, oi.notes = 'bar stock', oi.custom_name = 'Tap' "
+                "WHERE o.name = 'Glass of Beer'")
+        game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1)
+        thorin = entities.resolve_character("Thorin", conn=conn)["character"]
+        beer = entities.resolve_object_definition("Glass of Beer", conn=conn)["object"]
+        bought = entities.get_instance(thorin["inventory_id"], beer["object_id"], conn=conn) or {}
+        copied = {k: bought.get(k) for k in (
+            "properties_override", "condition_value", "notes", "custom_name")}
+        if copied != {"properties_override": {}, "condition_value": 100,
+                      "notes": None, "custom_name": None}:
+            problems.append(f"bought beer copied instance attributes: {copied}")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    if problems is None:
         return False, "looting check produced no result"
-    ok = box["res"].get("success") and box["qty"] == 1
-    return ok, "price-free transfer of generate_on_sale item works" if ok \
-        else f"loot failed: {box['res']}"
+    return not problems, "; ".join(problems) if problems else \
+        "shop beer can only be purchased; ordinary items can be looted"
 
 
+@mock.patch("mechanics._roll_die", lambda sides: sides)  # every attack hits
 def check_combat_flow():
     """One-call-per-move combat: a weapon attack opens the fight; each combat()
     call resolves ONE character's move and the turn must ALTERNATE (the turn is
@@ -634,14 +964,186 @@ def check_combat_flow():
     return ok, "; ".join(problems) if problems else "combat: turns alternate and persist, defend halves, surrender ends with notes"
 
 
+def check_attack_rolls():
+    """d20 + hit modifier must EXCEED armor class (5 + armor); damage comes
+    from the weapon's dXX+YY spec. Dice are scripted to pin the boundaries."""
+    problems = []
+    for spec, expected in {
+        "d8+1": (8, 1), "d4-2": (4, -2), "d10": (10, 0), "+3": (6, 3),
+        "-1": (6, -1), "": (6, 0), None: (6, 0), "junk": (6, 0),
+    }.items():
+        if mechanics._parse_damage(spec) != expected:
+            problems.append(f"damage {spec!r} parsed as {mechanics._parse_damage(spec)}")
+
+    # (attacker, weapon, target, dice, expected hit, expected damage)
+    cases = [
+        ("Knight", "Sword", "Thorin", [6], False, 0),        # 6+2 = AC 8: tie misses
+        ("Knight", "Sword", "Thorin", [7, 5], True, 6),      # d8+1
+        ("Thorin", "Dagger", "Knight", [10], False, 0),      # 10+1 = AC 11
+        ("Thorin", "Dagger", "Knight", [11, 4], True, 4),    # d6
+        ("Thorin", "fists", "Barmaid", [6], False, 0),       # 6-1 = AC 5 (no armor)
+        ("Thorin", "fists", "Barmaid", [7, 3], True, 3),     # Hands d4+0
+    ]
+
+    def _op(conn):
+        def hp(name):
+            return entities.resolve_character(name, conn=conn)["character"]["hp_current"]
+
+        def verify(label, res, dice, before, after, hit, damage):
+            if (res.get("hit"), res.get("damage"), before - after, dice) != (
+                    hit, damage, damage, []):
+                problems.append(f"{label}: expected hit={hit} damage={damage}, "
+                                f"HP {before}->{after}, unused dice {dice}, got {res}")
+
+        for attacker, weapon, target, script, hit, damage in cases:
+            dice, before = list(script), hp(target)
+            with mock.patch("mechanics._roll_die", lambda sides: dice.pop(0)):
+                res = game_tools.use_object(attacker, weapon, target)
+            verify(f"use_object {weapon} {script}", res, dice, before, hp(target), hit, damage)
+            game_tools.combat(action="flee")  # close the fight for the next case
+
+        # The combat tool follows the same rules; improvised weapons do half.
+        with mock.patch("mechanics._roll_die", lambda sides: 1):
+            game_tools.use_object("Knight", "Sword", "Thorin")  # opens, misses
+        for weapon, script, hit, damage in [
+            ("Dagger", [10], False, 0), ("Dagger", [11, 4], True, 4),
+            ("Leather Armor", [12, 5], True, 2),
+        ]:
+            dice, before = list(script), hp("Knight")
+            with mock.patch("mechanics._roll_die", lambda sides: dice.pop(0)):
+                res = game_tools.combat("Thorin", "attack", weapon, "Knight")
+            verify(f"combat {weapon} {script}", res, dice, before, hp("Knight"), hit, damage)
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    return not problems, "; ".join(problems) if problems else \
+        "hit rolls respect modifiers and armor class; damage specs applied"
+
+
+@mock.patch("mechanics._roll_die", lambda sides: sides)  # every attack hits
+def check_combat_inventory():
+    """combat() attacks go through use_object: the weapon must be carried, a
+    rejected attack changes nothing, and a consumable can be thrown."""
+    def _op(conn):
+        problems = []
+
+        def hp(name):
+            return entities.resolve_character(name, conn=conn)["character"]["hp_current"]
+
+        game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1)
+        game_tools.use_object("Knight", "Sword", "Thorin")  # Thorin's turn
+        before = (hp("Knight"), mechanics._read_combat_state_txn(conn))
+        # Direct use_object is blocked mid-fight, for attacks and consumables.
+        for args in (("Thorin", "Dagger", "Knight"), ("Thorin", "fists", "Knight"),
+                     ("Thorin", "Glass of Beer", "self"), ("Barmaid", "fists", "Knight")):
+            res = game_tools.use_object(*args)
+            if res.get("success") or "blocked during combat" not in res.get("error", ""):
+                problems.append(f"use_object{args} not blocked mid-fight: {res}")
+        if _quantity("Thorin", "Glass of Beer", conn) != 1:
+            problems.append("blocked use_object consumed the beer")
+        for weapon in ("Sword", "Empty Glass", "Nonexistent", "", 7):
+            res = game_tools.combat("Thorin", "attack", weapon)
+            if res.get("success"):
+                problems.append(f"attack with {weapon!r} accepted: {res}")
+        if (hp("Knight"), mechanics._read_combat_state_txn(conn)) != before:
+            problems.append("a rejected attack changed HP or the turn")
+
+        res = game_tools.combat("Thorin", "attack", "Glass of Beer")
+        if (res.get("damage"), res.get("turn")) != (3, "Knight"):
+            problems.append(f"thrown beer: expected 3 damage, Knight's turn: {res}")
+
+        # Defending halves exactly one landed blow: sword 9 -> 5, then 9.
+        game_tools.combat("Thorin", "defend")
+        blows = [game_tools.combat("Knight", "attack", "Sword").get("damage")
+                 for _ in range(2)]
+        if blows != [5, 9]:
+            problems.append(f"blows against a defender were {blows}, expected [5, 9]")
+
+        began = [n for n in _character_notes("Thorin", conn) if "Combat began" in n]
+        if len(began) != 1:
+            problems.append(f"{len(began)} 'Combat began' notes, expected 1")
+
+        # Knocking out a bystander through combat() leaves the fight open.
+        cursor = conn.cursor()
+        cursor.execute("UPDATE characters SET hp_current = 1 WHERE name = 'Barmaid'")
+        cursor.close()
+        res = game_tools.combat("Knight", "attack", "Sword", "Barmaid")
+        if not res.get("target_defeated") or not res.get("in_combat") \
+                or res.get("turn") != "Thorin":
+            problems.append(f"bystander defeat: {res}")
+
+        # Once the fight is over, use_object works again.
+        game_tools.combat(action="flee")
+        res = game_tools.use_object("Thorin", "Glass of Beer", "self")
+        if not res.get("success"):
+            problems.append(f"use_object still blocked after the fight: {res}")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    if problems is None:
+        return False, "combat inventory check produced no result"
+    return not problems, "; ".join(problems) if problems else \
+        "combat attacks require a carried weapon and share use_object's rules"
+
+
+@mock.patch("mechanics._roll_die", lambda sides: sides)  # every attack hits
+def check_defeat_ends_combat():
+    """An attack that defeats a combatant closes the saved fight,
+    whether it is the opening blow or a later one; defeating a bystander
+    leaves the other two fighting."""
+    def _op(conn):
+        problems = []
+
+        def set_hp(name, hp):
+            cursor = conn.cursor()
+            cursor.execute("UPDATE characters SET hp_current = %s, status = 'active' "
+                           "WHERE name = %s", (hp, name))
+            cursor.close()
+
+        def expect(label, res, in_combat):
+            if not res.get("target_defeated"):
+                problems.append(f"{label}: target not defeated: {res}")
+            if res.get("combat", res).get("in_combat") is not in_combat:
+                problems.append(f"{label}: reported {res.get('combat', res)}")
+            state = mechanics._read_combat_state_txn(conn)
+            if bool(state) is not in_combat:
+                problems.append(f"{label}: saved fight state is {state}")
+
+        set_hp("Barmaid", 1)
+        expect("opening blow", game_tools.use_object("Knight", "Sword", "Barmaid"), False)
+        if game_tools.combat(action="attack", weapon="fists").get("success"):
+            problems.append("combat() still accepted a move after the defeat")
+        for name in ("Knight", "Barmaid"):
+            if not any("combat ended" in n.lower() for n in _character_notes(name, conn)):
+                problems.append(f"no battle summary for {name}")
+
+        set_hp("Barmaid", 10)
+        game_tools.use_object("Knight", "Sword", "Barmaid")  # 9 damage: survives
+        expect("later blow", game_tools.combat("Knight", "attack", "Sword"), False)
+
+        set_hp("Barmaid", 1)
+        game_tools.use_object("Knight", "Sword", "Thorin")
+        res = game_tools.combat("Knight", "attack", "Sword", "Barmaid")
+        expect("bystander", res, True)
+        if res.get("turn") != "Thorin":
+            problems.append(f"bystander: turn is {res.get('turn')}, expected Thorin")
+        raise _RollbackOuter(problems)
+
+    problems = _rollback_outer(_op)
+    if problems is None:
+        return False, "defeat check produced no result"
+    return not problems, "; ".join(problems) if problems else \
+        "defeating a combatant closes the fight; defeating a bystander does not"
+
+
+@mock.patch("mechanics._roll_die", lambda sides: sides)  # every attack hits
 def check_combat_damage():
     """Repeated weapon attacks must actually subtract hit points: hammer the
-    Knight with use_object until an attack lands damage, then assert HP
+    Knight with fists until an attack lands damage, then assert HP
     dropped by exactly the reported damage."""
     def _op(conn):
         problems = []
-        # Open a fight first: use_object only deals weapon damage once combat
-        # is engaged (a bare weapon swing outside combat still opens it).
+        # use_object opens the fight; later attacks go through combat().
         opening = game_tools.use_object("Knight", "Sword", "Thorin")
         if not opening.get("success"):
             raise _RollbackOuter(f"opening attack failed: {opening}")
@@ -652,9 +1154,9 @@ def check_combat_damage():
         total_damage = 0
         hits = 0
         for _ in range(10):
-            res = game_tools.use_object("Thorin", "fists", "Knight")
+            res = game_tools.combat("Thorin", "attack", "fists")
             if not res.get("success"):
-                problems.append(f"use_object fists attack failed: {res}")
+                problems.append(f"fists attack failed: {res}")
                 break
             hits += 1
             if res.get("damage", 0) > 0:
@@ -684,12 +1186,22 @@ def check_unarmed_combat():
         probe = game_tools.combat(action="attack", weapon="fists")
         if probe.get("success"):
             problems.append(f"combat attack unexpectedly succeeded with no fight: {probe}")
-        qty_before = _quantity("Thorin", "fists", conn)
-        if qty_before:
-            problems.append("fists leaked into Thorin's inventory")
-        attack = game_tools.use_object("Thorin", "fists", "Knight")
-        if not attack.get("success"):
-            raise _RollbackOuter(f"fists attack failed: {attack}")
+        if _quantity("Thorin", "Hands", conn):
+            problems.append("Hands leaked into Thorin's inventory")
+        # Every name resolves to the Hands weapon and uses its stats.
+        for name in ("fists", "Hands", "unarmed attack"):
+            for label, attack in (
+                ("use_object", game_tools.use_object("Thorin", name, "Knight")),
+                ("combat", game_tools.combat("Thorin", "attack", name)),
+            ):
+                if attack.get("weapon") != "Hands" or \
+                        attack.get("rolls", {}).get("hit_modifier") != -1:
+                    problems.append(f"{label} {name!r} did not use Hands: {attack}")
+            game_tools.combat(action="flee")
+        # Only intrinsic weapons skip the inventory check.
+        if game_tools.use_object("Thorin", "Sword", "Knight").get("success"):
+            problems.append("Thorin attacked with a Sword he does not have")
+        game_tools.use_object("Thorin", "fists", "Knight")
         after = game_tools.combat(action="attack", weapon="fists")
         if not after.get("success"):
             problems.append(f"unarmed combat move failed: {after}")
@@ -817,11 +1329,19 @@ def main():
     check("use_object rejections", check_use_object_rejections)
     check("transfer/beer rollback safety", check_transfer_and_beer)
     check("beer consumption transform", check_beer_consumption)
+    check("healing potion", check_potion)
+    check("two different potions", check_different_potions)
+    check("beer does not heal, potion does", check_beer_vs_potion)
+    check("bar stock cannot be drunk", check_bar_stock_not_consumable)
+    check("transfers never duplicate", check_no_duplication)
     check("one armor at a time", check_armor_rule)
     check("purchase payment deduction", check_purchase_payment)
     check("drop to room", check_drop_to_room)
-    check("looting without price", check_looting_no_price)
+    check("looting", check_looting)
     check("combat mode flow", check_combat_flow)
+    check("attack hit & damage rolls", check_attack_rolls)
+    check("combat uses use_object rules", check_combat_inventory)
+    check("defeat ends combat", check_defeat_ends_combat)
     check("combat damage to HP", check_combat_damage)
     check("unarmed combat", check_unarmed_combat)
     check("live/test structure parity", check_structure_parity)

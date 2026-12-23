@@ -253,37 +253,6 @@ def parse_property_flags(properties):
     return {tok.strip().lower() for tok in text.strip("[]").split(",") if tok.strip()}
 
 
-def instance_has_flag(conn, inventory_id, object_id, flag):
-    """True if a physical instance of `object_id` held by `inventory_id`
-    carries `flag` in object_instances.properties_override.
-
-    The flag lives on the INSTANCE, not on the object definition: e.g. the
-    Barmaid's master beer copy is marked "generate_on_sale,non-transferable"
-    while purchased beer instances carry no properties at all.
-    """
-    query = (
-        "SELECT oi.properties_override FROM inventory_contents ic "
-        "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
-        "WHERE ic.inventory_id = %s AND oi.object_id = %s AND ic.quantity > 0"
-    )
-    if conn is not None:
-        rows = _fetch(conn, query, (inventory_id, object_id))
-        row = rows[0] if rows else None
-    else:
-        row = database.fetch_one(query, (inventory_id, object_id))
-    if row is None:
-        return False
-    override = row[0]
-    if isinstance(override, str) and override.strip():
-        try:
-            parsed = json.loads(override)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, dict):
-            override = parsed
-    return flag in parse_property_flags(override)
-
-
 def _parse_json(raw):
     if raw is None:
         return {}
@@ -344,15 +313,16 @@ def count_category(conn, inventory_id, category):
 
 
 def get_quantity(inventory_id, object_id, conn=None):
-    """Return the quantity of an object in an inventory (0 if absent)."""
+    """Return the quantity of an object in an inventory, summed over all of
+    its instances (0 if absent)."""
     query = (
-        "SELECT ic.quantity FROM inventory_contents ic "
+        "SELECT COALESCE(SUM(ic.quantity), 0) FROM inventory_contents ic "
         "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
         "WHERE ic.inventory_id = %s AND oi.object_id = %s"
     )
     rows = _fetch(conn, query, (inventory_id, object_id)) if conn is not None \
         else database.fetch_all(query, (inventory_id, object_id))
-    return rows[0][0] if rows else 0
+    return int(rows[0][0])
 
 
 def get_instance(inventory_id, object_id, conn=None):
@@ -380,10 +350,15 @@ def get_instance(inventory_id, object_id, conn=None):
 
 
 def objects_in_inventory(inventory_id, conn=None, visibility=None):
-    """List objects in an inventory with visibility. `visibility` filters."""
+    """List objects in an inventory with visibility. `visibility` filters.
+
+    Each has a "label", the name shown to the LLM: normally the display name,
+    but "Potion #8" (the instance id) when the inventory also holds a
+    DIFFERENT object of that name, so that every item can be named."""
     query = (
         "SELECT oi.object_id, o.name, o.category, o.description, o.value, o.properties, "
-        "oi.instance_id, oi.custom_name, oi.condition_value, oi.visibility, oi.notes, ic.quantity "
+        "oi.instance_id, oi.custom_name, oi.condition_value, oi.visibility, oi.notes, ic.quantity, "
+        "oi.properties_override "
         "FROM inventory_contents ic "
         "JOIN object_instances oi ON ic.instance_id = oi.instance_id "
         "JOIN objects o ON oi.object_id = o.object_id "
@@ -393,20 +368,65 @@ def objects_in_inventory(inventory_id, conn=None, visibility=None):
     if visibility is not None:
         query += " AND oi.visibility = %s"
         params.append(visibility)
+    query += " ORDER BY oi.instance_id"
     if conn is not None:
         rows = _fetch(conn, query, tuple(params))
     else:
         rows = database.fetch_all(query, tuple(params))
-    return [
+    objects = [
         {
             "object_id": r[0], "name": r[1], "category": r[2],
             "description": r[3], "value": r[4], "properties": _parse_json(r[5]),
             "instance_id": r[6], "custom_name": r[7],
             "condition_value": r[8], "visibility": r[9], "notes": r[10],
-            "quantity": r[11],
+            "quantity": r[11], "properties_override": _parse_json(r[12]),
         }
         for r in rows
     ]
+    for obj in objects:
+        display = obj["custom_name"] or obj["name"]
+        same_name = [o for o in objects if (o["custom_name"] or o["name"]) == display]
+        obj["label"] = (f"{display} #{obj['instance_id']}"
+                        if count_variants(same_name) > 1 else display)
+    return objects
+
+
+def count_variants(objects):
+    """How many materially different objects are in the list. Copies with the
+    same definition, custom name, notes and properties are interchangeable."""
+    return len({
+        (o["object_id"], o["custom_name"], o["notes"],
+         json.dumps(o["properties_override"], sort_keys=True))
+        for o in objects
+    })
+
+
+def match_objects(objects, name):
+    """The objects from an objects_in_inventory() list that `name` refers to:
+    a label with an instance id ("Potion #8"), or an exact object name, custom
+    name or note ("Healing potion")."""
+    numbered = re.fullmatch(r"(.*?)\s*#\s*(\d+)", name.strip())
+    if numbered:
+        wanted, instance_id = _normalize(numbered[1]), int(numbered[2])
+        return [o for o in objects if o["instance_id"] == instance_id
+                and wanted in (_normalize(o["name"]), _normalize(o["custom_name"] or ""))]
+    wanted = _normalize(name)
+    return [o for o in objects if wanted and wanted in (
+        _normalize(o["name"]), _normalize(o["custom_name"] or ""),
+        _normalize(o["notes"] or ""))]
+
+
+def ambiguous_object_error(holder_name, object_name, objects):
+    """Tool error for a name that fits several different held objects."""
+    labels = [o["label"] for o in objects]
+    return {
+        "success": False,
+        "ambiguous": True,
+        "error": (f"{holder_name} has different items matching '{object_name}': "
+                  f"{', '.join(labels)}. Call again with one of these exact names "
+                  "(inspect_entity shows how they differ)."),
+        "candidates": labels,
+    }
 
 
 def characters_in_location(location_id, conn=None):
@@ -477,41 +497,50 @@ def resolve_entity_at_location(name, location_id):
         "SELECT inventory_id FROM locations WHERE location_id = %s", (location_id,))
     if loc:
         for obj in objects_in_inventory(loc[0]):
-            display = obj.get("custom_name") or obj["name"]
-            if _score(name, display) >= FUZZY_CUTOFF and obj["visibility"] in ("obvious", "inspect"):
+            if _object_matches(name, obj) and obj["visibility"] in ("obvious", "inspect"):
                 candidates.append({"kind": "object", "entity": obj, "room_inventory": True})
 
     # Objects carried by characters present in the location.
     for char in characters_in_location(location_id):
         for obj in objects_in_inventory(char["inventory_id"]):
-            display = obj.get("custom_name") or obj["name"]
-            if _score(name, display) >= FUZZY_CUTOFF and obj["visibility"] in ("obvious", "inspect"):
+            if _object_matches(name, obj) and obj["visibility"] in ("obvious", "inspect"):
                 candidates.append({"kind": "object", "entity": obj, "carrier": char["name"]})
 
     if not candidates:
         return {"success": False, "error": f"No entity matching '{name}' was found here."}
 
-    # Group by display name; ambiguity only when materially different entities
-    # share the same matched name with different kinds/ids.
+    # An exact match beats a merely similar name.
+    exact = [
+        c for c in candidates
+        if (match_objects([c["entity"]], name) if c["kind"] == "object"
+            else _normalize(c["entity"]["name"]) == _normalize(name))
+    ]
+    candidates = exact or candidates
+
     kinds = {c["kind"] for c in candidates}
     if len(kinds) > 1:
         return {
             "success": False,
             "ambiguous": True,
             "error": f"'{name}' matches multiple kinds of entity here ({', '.join(sorted(kinds))}). Be more specific.",
-            "candidates": sorted({str(c.get("custom_name") or c.get("name")) for c in candidates}),
+            "candidates": sorted({c["entity"].get("label") or c["entity"]["name"] for c in candidates}),
         }
 
-    if len(candidates) > 1:
-        names = {str(c["entity"].get("custom_name") or c["entity"]["name"]) for c in candidates}
-        object_ids = {c["entity"].get("instance_id") for c in candidates if c["kind"] == "object"}
-        char_ids = {c["entity"]["character_id"] for c in candidates if c["kind"] == "character"}
-        if len(names) > 1 or len(object_ids) > 1 or len(char_ids) > 1:
-            return {
-                "success": False,
-                "ambiguous": True,
-                "error": f"Multiple different entities match '{name}': {', '.join(sorted(names))}.",
-                "candidates": sorted(names),
-            }
+    # Several objects of one name are all returned, so they can be compared.
+    # Different names (or characters) are ambiguous.
+    names = {c["entity"].get("custom_name") or c["entity"]["name"] for c in candidates}
+    char_ids = {c["entity"]["character_id"] for c in candidates if c["kind"] == "character"}
+    if not (exact and kinds == {"object"}) and (len(names) > 1 or len(char_ids) > 1):
+        return {
+            "success": False,
+            "ambiguous": True,
+            "error": f"Multiple different entities match '{name}': {', '.join(sorted(names))}.",
+            "candidates": sorted(names),
+        }
 
     return {"success": True, "matches": candidates}
+
+
+def _object_matches(name, obj):
+    display = obj.get("custom_name") or obj["name"]
+    return _score(name, display) >= FUZZY_CUTOFF or bool(match_objects([obj], name))

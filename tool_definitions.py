@@ -97,8 +97,9 @@ TOOL_DEFINITIONS = [
                 "Python calculates all mechanical effects (damage, healing, "
                 "consumption) from the object's category and properties. Attacking "
                 "another character with a weapon (or with 'fists' for an unarmed "
-                "attack — no item needed) opens turn-based combat; use the combat "
-                "tool afterwards. Unsupported uses return a clear explanation."
+                "attack — no item needed) opens turn-based combat. Blocked while a "
+                "fight is active: use the combat tool for every move then. Attacks roll to hit against the target's armor "
+                "class and may miss (see 'hit' in the result). Unsupported uses return a clear explanation."
             ),
             "parameters": {
                 "type": "object",
@@ -109,7 +110,7 @@ TOOL_DEFINITIONS = [
                     },
                     "object": {
                         "type": "string",
-                        "description": "Name of the object being used.",
+                        "description": "Name of the object being used, exactly as listed (e.g. 'Dagger' or 'Potion #8').",
                     },
                     "target": {
                         "type": "string",
@@ -125,10 +126,13 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "transfer_item",
             "description": (
-                "Move a physical object between inventories (gift, loot, sale, or "
+                "Move ONE unit of an object (or `quantity` units) between "
+                "inventories (gift, loot, sale, or "
                 "free transfer). Omit price for free transfers and looting (no price "
                 "check). When price is given it must match the seller's merchant "
-                "price; buyer funds are validated and payment moves to the seller. A "
+                "price; buyer funds are validated and payment moves to the seller. Shop "
+                "stock such as the Barmaid's beer cannot be taken for free, only "
+                "purchased. A "
                 "character can only carry ONE piece of armor: existing armor must be "
                 "transferred away first. Runs in one database transaction."
             ),
@@ -137,7 +141,7 @@ TOOL_DEFINITIONS = [
                 "properties": {
                     "object": {
                         "type": "string",
-                        "description": "Name of the object to transfer.",
+                        "description": "Name of the object to transfer, exactly as listed (e.g. 'Dagger' or 'Potion #8').",
                     },
                     "source": {
                         "type": "string",
@@ -149,8 +153,14 @@ TOOL_DEFINITIONS = [
                     },
                     "price": {
                         "type": "integer",
-                        "description": "Optional sale price in gold pieces. Omit for free transfers/looting; when given, must match the seller's merchant price.",
+                        "description": "Optional sale price in gold pieces PER UNIT. Omit for free transfers/looting; when given, must match the seller's merchant price.",
                         "minimum": 0,
+                    },
+                    "quantity": {
+                        "type": "integer",
+                        "description": "How many units to transfer, including gold pieces. Defaults to 1.",
+                        "minimum": 1,
+                        "default": 1,
                     },
                 },
                 "required": ["object", "source", "destination"],
@@ -188,7 +198,7 @@ TOOL_DEFINITIONS = [
                     },
                     "weapon": {
                         "type": "string",
-                        "description": "For action='attack': the object used (e.g. 'Dagger', 'fists', or any inventory object thrown at the opponent).",
+                        "description": "For action='attack': the object used (e.g. 'Dagger', 'fists', or anything else the attacker is carrying).",
                     },
                     "target": {
                         "type": "string",

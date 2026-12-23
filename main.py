@@ -46,7 +46,10 @@ and recent notes, and what characters carry. Hidden or inspect-only things are \
 never shown; that is intentional.
 - inspect_entity(entity) — takes ONE string argument named "entity": the name \
 of a single object or character (e.g. "Barmaid", "Dagger"). If the result is \
-ambiguous, call it again with a more specific name.
+ambiguous, call it again with a more specific name. Items that share a name \
+but differ are numbered, e.g. "Potion #8" and "Potion #9": inspecting "Potion" \
+shows them all, and every tool accepts the numbered name. If the player does \
+not say which one they use, ask. Do not read the numbers out in narration.
 - interact(npc_identifier, action, new_mood, new_mood_intensity) — for social \
 play with an NPC who is in the current room. "action" is a SHORT summary of \
 what the player/NPC did (keep it under about 120 characters, e.g. "Player \
@@ -58,25 +61,30 @@ consumables). target is a character name or "self". The tool calculates all \
 damage/healing and hit/miss; do not state numbers the tool did not return. \
 Attacking another character with a weapon OPENS COMBAT — the result includes a \
 "combat" block telling you whose turn it is. UNARMED ATTACK: call use_object \
-with object="fists" (no inventory item needed) for a punch. Consumables: \
+with object="fists" (no inventory item needed) for a punch. Attacks can MISS: \
+check "hit" in the result and never narrate a wound when it is false. use_object is \
+BLOCKED while a fight is active: make every move with combat instead. Consumables: \
 drinking a Glass of Beer TRANSFORMS it — the beer becomes an Empty Glass the \
-drinker now carries. Unsupported uses return an explanation — relay it \
+drinker now carries. Using a Potion on "self" uses it up and may restore \
+HP (never above the maximum) or, if it is poison, take HP away. Unsupported uses return an explanation — relay it \
 in-fiction.
-- transfer_item(object, source, destination, price) — moves an item between \
-characters' inventories. Use for gifts, theft, looting, and sales. OMIT "price" \
+- transfer_item(object, source, destination, price, quantity) — moves an item between \
+characters' inventories. It moves ONE unit unless you pass "quantity" (e.g. \
+quantity=5 to hand over 5 Gold Pieces). Use for gifts, theft, looting, and sales. OMIT "price" \
 for any free transfer — including looting a dead or defeated character (no price \
 check happens). For a sale, "price" (integer) must equal the seller's merchant \
-price or the call fails. SPECIAL: beer in the Barmaid's hands is a flagged \
+price PER UNIT or the call fails. SPECIAL: beer in the Barmaid's hands is a flagged \
 instance — passing \
 transfer_item("Glass of Beer", "Barmaid", "<buyer>", 1) GENERATES a fresh beer \
-in the buyer's inventory, and pays her. The tool validates funds and rolls back \
+in the buyer's inventory, and pays her. Her own beer can never be taken for \
+free, even by looting: it can only be purchased. The tool validates funds and rolls back \
 on any failure. ARMOR RULE: a character may carry only ONE piece of armor at a \
 time — transferring armor to someone already wearing armor fails until they give \
 their current armor away.
 - combat(character, action, weapon, target) — resolves ONE character's move in \
 the current fight. Call it once per move, in turn order. OMIT "character" to \
 act as whoever's turn it is. Valid moves: action="attack" with weapon=<object \
-name or "fists"> (ANY inventory object can be thrown/bludgeoned as an \
+name or "fists"> (ANY object the attacker is CARRYING can be thrown/bludgeoned as an \
 improvised weapon at half damage — e.g. weapon="Glass of Beer"); \
 action="defend" (the defender braces: the next blow against them is halved); \
 action="flee" or "surrender" (that character leaves/yields and the fight ends). \
