@@ -1,6 +1,6 @@
 """Ollama-compatible function-calling tool definitions.
 
-Nine LLM-facing tools. Definitions are kept separate from the implementation
+Ten LLM-facing tools. Definitions are kept separate from the implementation
 in game_tools.py / mechanics.py.
 """
 
@@ -293,11 +293,41 @@ TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "mission",
+            "description": (
+                "The player's missions. 'learn': an NPC who offers a mission "
+                "tells the player, or the player reads it on a flyer. "
+                "'accept': the player agrees to a known mission. 'review': "
+                "requirements, progress and reward (omit name for all known "
+                "missions). 'abandon': give up an active mission. Success, "
+                "failure and rewards are decided automatically and reported by "
+                "the other tools as 'mission_updates'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "One of: 'learn', 'accept', 'review', 'abandon'.",
+                        "enum": ["learn", "accept", "review", "abandon"],
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Title of the mission, exactly as listed. Optional for 'review'.",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
 def get_tool_definitions() -> list:
-    """Return a copy of the nine tool definitions for the Ollama chat API."""
+    """Return a copy of the ten tool definitions for the Ollama chat API."""
     return [dict(t) for t in TOOL_DEFINITIONS]
 
 
@@ -315,5 +345,6 @@ def get_tool_function(name):
         "move_character": game_tools.move_character,
         "update_skills": game_tools.update_skills,
         "update_xp": game_tools.update_xp,
+        "mission": game_tools.mission,
     }
     return functions.get(name)

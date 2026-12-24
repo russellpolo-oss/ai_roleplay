@@ -12,6 +12,8 @@ START TRANSACTION;
 
 SET FOREIGN_KEY_CHECKS = 0;
 
+DROP TABLE IF EXISTS character_missions;
+DROP TABLE IF EXISTS missions;
 DROP TABLE IF EXISTS character_notes;
 DROP TABLE IF EXISTS characters;
 DROP TABLE IF EXISTS merchant_prices;
@@ -137,6 +139,31 @@ CREATE TABLE character_notes (
   PRIMARY KEY (note_id),
   KEY idx_character_notes (character_id, created_at),
   CONSTRAINT fk_note_character FOREIGN KEY (character_id) REFERENCES characters (character_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE missions (
+  mission_id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  title varchar(150) NOT NULL,
+  description text DEFAULT NULL,
+  giver_character_id bigint(20) unsigned DEFAULT NULL,
+  success_criteria longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL CHECK (json_valid(success_criteria)),
+  failure_criteria longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(failure_criteria)),
+  rewards longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(rewards)),
+  PRIMARY KEY (mission_id),
+  UNIQUE KEY uq_mission_title (title),
+  KEY fk_mission_giver (giver_character_id),
+  CONSTRAINT fk_mission_giver FOREIGN KEY (giver_character_id) REFERENCES characters (character_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE character_missions (
+  character_id bigint(20) unsigned NOT NULL,
+  mission_id bigint(20) unsigned NOT NULL,
+  status enum('known','active','completed','failed') NOT NULL DEFAULT 'known',
+  progress longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(progress)),
+  PRIMARY KEY (character_id, mission_id),
+  KEY fk_character_mission (mission_id),
+  CONSTRAINT fk_mission_character FOREIGN KEY (character_id) REFERENCES characters (character_id) ON DELETE CASCADE,
+  CONSTRAINT fk_character_mission FOREIGN KEY (mission_id) REFERENCES missions (mission_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;

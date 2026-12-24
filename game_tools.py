@@ -1,4 +1,4 @@
-"""The nine LLM-facing game tools.
+"""The ten LLM-facing game tools.
 
 These are the only functions the LLM may call (via tool_definitions.py).
 Each returns a structured dict: {'success': bool, ...data or 'error': str}.
@@ -11,6 +11,32 @@ import database
 import entities
 from mechanics import use_object_on_target
 import mechanics
+import missions
+
+
+class _Refused(Exception):
+    """Undoes the transaction of a tool call that was refused."""
+
+    def __init__(self, result):
+        super().__init__(result.get("error"))
+        self.result = result
+
+
+def _run_tool(operation, transfer=False):
+    """Run a world-changing tool in one transaction and judge the active
+    missions afterwards. A refused call leaves no trace."""
+    def _op(conn):
+        result = operation(conn)
+        if not result.get("success"):
+            raise _Refused(result)
+        return missions.track(conn, result, transfer=transfer)
+
+    try:
+        return database.transaction(_op)
+    except _Refused as refused:
+        return refused.result
+    except database.DatabaseError as exc:
+        return {"success": False, "error": str(exc)}
 
 
 def get_location():
@@ -57,8 +83,14 @@ def get_location():
         if char["name"] == entities.ACTIVE_PLAYER:
             player, player_objects = char, carried
 
-    # Merchants who buy surplus goods: what they would pay the player.
+    # NPCs with missions to offer, and merchants who buy surplus goods: what
+    # they would pay the player.
     for char, view in zip(characters, character_views):
+        if char["hp_current"] > 0:
+            offered = missions.offered_by_character(
+                char["character_id"], player["character_id"])
+            if offered:
+                view["offers_missions"] = offered
         percent = entities.buying_percent(char["inventory_id"])
         if percent:
             offers = [
@@ -168,6 +200,8 @@ def inspect_entity(entity):
                 "properties": obj["properties"],
                 "notes": obj["notes"],
             })
+            if missions.titles_on_object(obj):
+                results[-1]["missions"] = missions.titles_on_object(obj)
             price = "carrier_id" in candidate and entities.merchant_price(
                 candidate["carrier_id"], obj["object_id"])
             if price:
@@ -256,7 +290,7 @@ def use_object(character, object, target):
     Python (not the LLM) determines the mechanical effect from the object's
     category and properties. Returns a clear explanation for unsupported uses.
     """
-    return use_object_on_target(character, object, target)
+    return _run_tool(lambda conn: use_object_on_target(character, object, target))
 
 
 def transfer_item(object, source, destination, price=None, quantity=1):
@@ -286,12 +320,8 @@ def transfer_item(object, source, destination, price=None, quantity=1):
     if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity < 1:
         return {"success": False, "error": "quantity must be a positive integer."}
 
-    try:
-        return entities.database.transaction(
-            lambda conn: _transfer_in_txn(
-                conn, object, source, destination, price, quantity))
-    except entities.database.DatabaseError as exc:
-        return {"success": False, "error": str(exc)}
+    return _run_tool(lambda conn: _transfer_in_txn(
+        conn, object, source, destination, price, quantity), transfer=True)
 
 
 def _transfer_in_txn(conn, object_name, source_name, destination_name, price, quantity):
@@ -681,11 +711,7 @@ def move_character(character, destination):
     ):
         if not check["success"]:
             return check
-    try:
-        result = entities.database.transaction(
-            lambda conn: _move_in_txn(conn, character, destination))
-    except entities.database.DatabaseError as exc:
-        return {"success": False, "error": str(exc)}
+    result = _run_tool(lambda conn: _move_in_txn(conn, character, destination))
     if result["success"] and result["character"] == entities.ACTIVE_PLAYER:
         result["scene"] = get_location()
     return result
@@ -771,11 +797,7 @@ def update_skills(character, object, change):
     ):
         if not check["success"]:
             return check
-    try:
-        return entities.database.transaction(
-            lambda conn: _update_skills_in_txn(conn, character, object, change))
-    except entities.database.DatabaseError as exc:
-        return {"success": False, "error": str(exc)}
+    return _run_tool(lambda conn: _update_skills_in_txn(conn, character, object, change))
 
 
 def _update_skills_in_txn(conn, character_name, object_name, change):
@@ -903,5 +925,36 @@ def combat(character=None, action="attack", weapon=None, target=None):
     Omit `character` to act as whoever's turn it is. A battle summary is
     written to both combatants' notes when the fight ends.
     """
-    return mechanics.combat_move(character=character, action=action,
-                                 weapon=weapon, target=target)
+    return _run_tool(lambda conn: mechanics.combat_move(
+        character=character, action=action, weapon=weapon, target=target))
+
+
+# ---------------------------------------------------------------------------
+# Tool 10: missions
+# ---------------------------------------------------------------------------
+
+MISSION_ACTIONS = ("learn", "accept", "review", "abandon")
+
+
+def mission(action, name=None, character=entities.ACTIVE_PLAYER):
+    """Tool 10: Learn about, accept, review or abandon a mission.
+
+      'learn'   - hear of the mission `name` from an NPC who offers it, or read
+                  of it on a flyer; the source must be within reach.
+      'accept'  - make a known mission active. Several can be active at once.
+      'review'  - requirements, progress and reward of `name`, or of every
+                  known mission if `name` is omitted.
+      'abandon' - give up an active mission; it can be accepted again.
+    Success and failure are judged automatically by the other tools and
+    reported as "mission_updates". The LLM cannot decide them.
+    """
+    if action not in MISSION_ACTIONS:
+        return {"success": False, "error": f"action must be one of {', '.join(MISSION_ACTIONS)}."}
+    if name or action != "review":
+        check = entities.validate_identifier(name, "name")
+        if not check["success"]:
+            return check
+    check = entities.validate_identifier(character, "character")
+    if not check["success"]:
+        return check
+    return _run_tool(lambda conn: missions.act(conn, action, name, character))

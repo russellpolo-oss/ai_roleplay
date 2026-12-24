@@ -272,8 +272,7 @@ def transaction(operations):
                 try:
                     conn.rollback()
                 except MySQLError:
-                    pass
-                _invalidate_txn_connection()
+                    _invalidate_txn_connection()
         if not isinstance(exc, MySQLError):
             raise
         # Log the real underlying error (sanitized: no credentials). The

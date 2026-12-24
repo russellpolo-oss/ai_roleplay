@@ -20,14 +20,28 @@ Development roadmap
     ✅- comat-mode narrows action to the battle, controls who has a turn
 
    What we're proving: The LLM can observe a world, understand its contents, interact with an NPC, fight, and manipulate objects while Python and MariaDB maintain the actual game state.
-2. Phase 2 — Movement and exploration
+2. ✅Phase 2 — Movement and exploration
    
-   Expand the existing world to multiple connected locations.
-   - Populate additional map records and exits.
-   - Implement move_character().
-   - Allow the player to explore connected rooms.
-   - Ensure room inventories and occupants update correctly as characters move.
+   ✅Expand the existing world to multiple connected locations.
+   ✅- Populate additional map records and exits.
+   ✅- Implement move_character().
+   ✅- Allow the player to explore connected rooms.
+   ✅- Ensure room inventories and occupants update correctly as characters move.
    What we're proving: The same architecture works across a world rather than a single room.
+2.5 ✅Phase 2.5 — Missions, goals and rewards
+   
+   ✅Give the player goals to pursue. The AI tells the story; Python decides when a mission succeeds or fails.
+   ✅- Learn of a mission by talking to a character, or by reading a flyer in the town square.
+   ✅- mission() — learn, accept, review and abandon missions. A mission must be accepted before it counts, and several can be active at once.
+   ✅- Success criteria: all must be met. The reward (XP, gold, objects, or a combination) is created fresh and paid immediately.
+   ✅- Failure criteria: any one fails the mission, even if the success criteria are also met. No reward.
+   ✅- Criteria: defeat a character, give or take an item, have an item, leave an item somewhere, reach a location, reach a skill level.
+   ✅- Sample missions: A Peace Offering, Blade Work, The Missing Crown, A Quiet Robbery.
+   Later:
+   - Deadlines (the game has no clock yet).
+   - Missions that unlock other missions.
+   - Goals judged by conversation, such as persuading someone.
+   What we're proving: The game can give the player goals and judge the results itself, without relying on the AI.
 3. Phase 3 — AI world-building assistant
    
    Build a separate AI facility that can populate the database.

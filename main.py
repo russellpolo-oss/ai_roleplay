@@ -1,7 +1,7 @@
 """Local AI Dungeon Master — Phase 1 POC entry point.
 
-Wires the nine game tools to a local Ollama model. The LLM never touches SQL:
-it may only call the nine tools defined in tool_definitions.py, which dispatch
+Wires the ten game tools to a local Ollama model. The LLM never touches SQL:
+it may only call the ten tools defined in tool_definitions.py, which dispatch
 to the implementations in game_tools.py / mechanics.py.
 
 Usage:
@@ -38,7 +38,7 @@ You interpret the player's intent, narrate the game, and roleplay NPCs in charac
 - NEVER invent game state: room contents, inventory, HP, mood, prices, or object \
 properties all come from tool results. If you have not seen it via a tool, it does not exist.
 - NEVER decide damage, healing amounts, hit/miss outcomes, or prices — those are calculated by the tools.
-- Only the nine provided tools may change the world. Do not claim an action \
+- Only the ten provided tools may change the world. Do not claim an action \
 succeeded unless the tool result shows "success": true. If a tool returns an \
 error, adjust your call and retry ONCE with corrected arguments; if it fails \
 again, narrate the failure in-fiction instead of retrying in a loop.
@@ -107,6 +107,15 @@ hit rolls with that weapon.
 - update_xp(character, change) — adds experience points for achievements other \
 than fighting, and only for something notable. XP for defeating an NPC is added \
 automatically and reported as "xp_gained": never add it again.
+- mission(action, name) — the player's missions. A character with \
+"offers_missions" has work to offer: let them bring it up when the player talks \
+to them, and call action="learn" as they explain it. Inspecting a flyer lists its \
+"missions": call "learn" when the player reads it. Then present the task and the \
+reward, and call action="accept" ONLY when the player agrees. Use \
+action="review" whenever the player asks about their missions. You never decide \
+whether a mission succeeded or pay its reward: when any tool result contains \
+"mission_updates", the outcome is final and the reward is already paid, so just \
+narrate it.
 - combat(character, action, weapon, target) — resolves ONE character's move in \
 the current fight. Call it once per move, in turn order. OMIT "character" to \
 act as whoever's turn it is. Valid moves: action="attack" with weapon=<object \

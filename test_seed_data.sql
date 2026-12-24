@@ -12,16 +12,21 @@
 --             5: Rented Room, 6: Barracks
 --   inventory 1: Tavern Inventory, 2: Thorin, 3: Knight, 4: Barmaid,
 --             5-8: Town Square, Store, Inn, Rented Room, 9: Shopkeeper,
---             10: Innkeeper, 11: Barracks, 12: Coach
+--             10: Innkeeper, 11: Barracks, 12: Coach,
+--             13: Nobleman
 --   objects 1-9: Sword, Plate Armor, Dagger, Gold Pieces, Glass of Beer,
 --                Empty Glass, Leather Armor, Hands, Potion
---           10-19: shop goods, Room Key, Shop Ledger, Weapon Training
+--           10-19: shop goods, Room Key, Shop Ledger, Weapon Training,
+--                  20: Flyer, 21: Silver Crown
 --   characters 1: Thorin, 2: Knight, 3: Barmaid, 4: Shopkeeper, 5: Innkeeper,
---              6: Coach
+--              6: Coach, 7: Nobleman
+--   missions 1-4
 --
 -- Locked rooms: an object of category "key" with {"unlocks": "<location>"}
 -- locks that location; a character must carry the key to enter. The Innkeeper
 -- rents the room by selling its key.
+-- Missions: the criteria and rewards are described in missions.py. A mission is
+-- offered by its giver, or by an object with {"missions": ["<title>"]} (Flyer).
 -- Training: whoever holds an item with {"trains_skills": true} (the Coach)
 -- teaches weapon skills for its merchant price per point; see update_skills.
 -- XP: an NPC's xp is what the player earns by defeating them; the player's is
@@ -53,6 +58,8 @@ SET FOREIGN_KEY_CHECKS = 0;
 DELETE FROM inventory_contents;
 DELETE FROM object_instances;
 DELETE FROM merchant_prices;
+DELETE FROM character_missions;
+DELETE FROM missions;
 DELETE FROM character_notes;
 DELETE FROM characters;
 DELETE FROM objects;
@@ -110,7 +117,8 @@ INSERT INTO inventories (inventory_id, name) VALUES
   (4, 'Barmaid'),
   (9, 'Shopkeeper'),
   (10, 'Innkeeper'),
-  (12, 'Coach');
+  (12, 'Coach'),
+  (13, 'Nobleman');
 
 -- 3. Object definitions (id pinned so live and test match). The definitions
 --    stay clean: game-rule attributes like generate_on_sale live on the
@@ -138,7 +146,10 @@ INSERT INTO objects (object_id, name, category, description, weight, value, prop
   -- Marks its holder as a buyer of surplus goods.
   (18, 'Shop Ledger',       'tool',       'The shopkeeper''s record of goods bought.', 1.0, 0, '{"buys_at_percent":50}'),
   -- Marks its holder as a trainer; its merchant price is the fee per point.
-  (19, 'Weapon Training',   'service',    'A lesson with a weapon the student owns.', 0.0, 0, '{"trains_skills":true}');
+  (19, 'Weapon Training',   'service',    'A lesson with a weapon the student owns.', 0.0, 0, '{"trains_skills":true}'),
+  -- Mission objects.
+  (20, 'Flyer',             'notice',     'A weathered flyer nailed to the post of the well.', 0.0, 0, '{}'),
+  (21, 'Silver Crown',      'treasure',   'A slender silver crown set with tiny sapphires.', 1.0, 100, '{}');
 
 -- 4. Characters
 INSERT INTO characters
@@ -156,7 +167,9 @@ INSERT INTO characters
   (5, 'Innkeeper', 'npc',  'A tall, silver-haired woman with a ring of keys at her belt.',
       'Courteous, unflappable, discreet', 4, 10, 10, 10, 15, 15, 1, 10),
   (6, 'Coach', 'npc',      'A scarred, broad-shouldered veteran with a wooden practice sword under one arm.',
-      'Gruff, demanding, fair', 6, 12, 10, 10, 30, 30, 1, 10);
+      'Gruff, demanding, fair', 6, 12, 10, 10, 30, 30, 1, 10),
+  (7, 'Nobleman', 'npc',   'A pale young lord in a fine but travel-stained coat, lodging at the inn.',
+      'Anxious, formal, easily offended', 4, 13, 10, 10, 10, 10, 1, 10);
 
 -- 5. Starting stacks. One object_instances row per stack, so instance ids
 --    are deterministic: 1 Gold Pieces (Thorin), 2 Gold Pieces (Knight),
@@ -187,7 +200,10 @@ INSERT INTO object_instances (instance_id, object_id, properties_override, notes
   (16, 16, '{"flags": "generate_on_sale,non-transferable"}', NULL),  -- Chain Mail (shop stock)
   (17, 4, NULL, NULL),  -- Gold Pieces (Shopkeeper)
   (19, 17, '{"flags": "generate_on_sale,non-transferable"}', NULL),  -- Room Key (Innkeeper)
-  (20, 4, NULL, NULL);  -- Gold Pieces (Innkeeper)
+  (20, 4, NULL, NULL),  -- Gold Pieces (Innkeeper)
+  (22, 20, '{"flags": "non-transferable", "missions": ["The Missing Crown"]}',
+   'REWARD! My silver crown was stolen, I believe by a knight. Return it to me at the inn and be paid handsomely. - A Nobleman'),  -- Flyer (Town Square)
+  (23, 21, NULL, NULL);  -- Silver Crown (Knight)
 
 INSERT INTO object_instances (instance_id, object_id, visibility, properties_override) VALUES
   (18, 18, 'hidden', '{"flags": "non-transferable"}'),  -- Shop Ledger (Shopkeeper)
@@ -214,7 +230,9 @@ INSERT INTO inventory_contents (inventory_id, instance_id, quantity) VALUES
   (9, 18, 1),   -- Shopkeeper: Shop Ledger
   (10, 19, 1),  -- Innkeeper: Room Key master copy (generate_on_sale)
   (10, 20, 20), -- Innkeeper: 20 GP
-  (12, 21, 1);  -- Coach: Weapon Training
+  (12, 21, 1),  -- Coach: Weapon Training
+  (5, 22, 1),   -- Town Square: Flyer
+  (3, 23, 1);   -- Knight: Silver Crown
 
 -- 6. Merchant prices: the Barmaid sells beer at 1 GP, the Shopkeeper his stock
 --    at full value, and the Innkeeper rents the room (sells its key) for 3 GP.
@@ -230,5 +248,30 @@ INSERT INTO merchant_prices (character_id, object_id, price) VALUES
   (4, 16, 40),
   (5, 17, 3),
   (6, 19, 10);
+
+-- 7. Missions
+INSERT INTO missions
+  (mission_id, title, description, giver_character_id,
+   success_criteria, failure_criteria, rewards) VALUES
+  (1, 'A Peace Offering',
+   'The Barmaid is tired of the Knight''s brooding. Bring him a Glass of Beer, and do not start a brawl.', 3,
+   '[{"type": "give_item", "object": "Glass of Beer", "to": "Knight"}]',
+   '[{"type": "defeated", "character": "Knight"}]',
+   '{"xp": 25, "gold": 5, "objects": ["Trail Rations"]}'),
+  (2, 'Blade Work',
+   'The Coach wants to see some dedication: train with the Dagger.', 6,
+   '[{"type": "skill", "weapon": "Dagger", "level": 1}]',
+   NULL,
+   '{"xp": 20, "gold": 5}'),
+  (3, 'The Missing Crown',
+   'A Nobleman staying at the inn has lost his Silver Crown, stolen by a knight. Get it and bring it to him.', NULL,
+   '[{"type": "give_item", "object": "Silver Crown", "to": "Nobleman"}]',
+   '[{"type": "defeated", "character": "Nobleman"}]',
+   '{"xp": 50, "gold": 30}'),
+  (4, 'A Quiet Robbery',
+   'The Knight has a grudge against the Shopkeeper. Take 20 gold from him, but leave him standing.', 2,
+   '[{"type": "take_item", "object": "Gold Pieces", "from": "Shopkeeper", "quantity": 20}]',
+   '[{"type": "defeated", "character": "Shopkeeper"}]',
+   '{"xp": 40, "objects": ["Elixir of Healing"]}');
 
 COMMIT;

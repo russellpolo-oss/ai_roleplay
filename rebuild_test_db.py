@@ -10,7 +10,7 @@ edited directly:
 Steps performed by rebuild():
   1. CREATE DATABASE IF NOT EXISTS rpg_game_test (test-mode connection).
   2. Execute test_seed_structure.sql — explicit DROP TABLE IF EXISTS + CREATE
-     TABLE for all 9 tables, so the tested structure is plain, reviewable SQL.
+     TABLE for all tables, so the tested structure is plain, reviewable SQL.
   3. Execute test_seed_data.sql — the known starting dataset.
 
 Run directly:  python rebuild_test_db.py

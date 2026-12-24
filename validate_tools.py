@@ -18,6 +18,7 @@ import database
 import entities
 import game_tools
 import mechanics
+import missions
 import tool_definitions
 
 RESULTS = []
@@ -49,6 +50,7 @@ EXPECTED_TOOLS = {
     "move_character": ["character", "destination"],
     "update_skills": ["character", "object", "change"],
     "update_xp": ["character", "change"],
+    "mission": ["action"],
 }
 
 
@@ -74,6 +76,7 @@ def check_signatures():
         "move_character": ["character", "destination"],
         "update_skills": ["character", "object", "change"],
         "update_xp": ["character", "change"],
+        "mission": ["action", "name", "character"],
     }
     for name, params in expected_params.items():
         fn = getattr(game_tools, name, None)
@@ -153,6 +156,9 @@ REQUIRED_TABLES = {
                    "location_id", "inventory_id", "strength", "dexterity", "constitution",
                    "intelligence", "wisdom", "charisma", "hp_current", "hp_max",
                    "status", "mood", "mood_intensity", "level", "xp", "skills"],
+    "missions": ["mission_id", "title", "description", "giver_character_id",
+                 "success_criteria", "failure_criteria", "rewards"],
+    "character_missions": ["character_id", "mission_id", "status", "progress"],
     "character_notes": ["note_id", "character_id", "created_at", "source", "note"],
     "location_exits": ["exit_id", "source_location_id", "direction",
                        "destination_location_id", "description"],
@@ -172,7 +178,7 @@ def check_schema():
         if missing:
             problems.append(f"{table}: missing columns {missing}")
     ok = not problems
-    return ok, "; ".join(problems) if problems else "all 9 tables and required columns present"
+    return ok, "; ".join(problems) if problems else f"all {len(REQUIRED_TABLES)} tables and required columns present"
 
 
 def _quantity(char_name, obj_name, conn=None):
@@ -921,7 +927,7 @@ def check_movement():
             ("outside", "Town Square", square, set()),
             ("the store", "The Store", {"Town Square"}, {"Shopkeeper"}),
             ("Town Square", "Town Square", square, set()),
-            ("inn", "The Inn", {"Town Square", "Rented Room"}, {"Innkeeper"}),
+            ("inn", "The Inn", {"Town Square", "Rented Room"}, {"Innkeeper", "Nobleman"}),
             ("outside", "Town Square", square, set()),
             ("south", "Barracks", {"Town Square"}, {"Coach"}),
             ("Town Square", "Town Square", square, set()),
@@ -1313,6 +1319,210 @@ def check_xp():
         return problems
 
     return _run_rolled_back(_op, "XP accumulates; each defeat pays the NPC's value once")
+
+
+def _mission_status(conn):
+    """{title: status} of every mission Thorin knows."""
+    thorin = _character("Thorin", conn)["character_id"]
+    return {m["title"]: m["status"] for m in missions._load(conn, thorin) if m["status"]}
+
+
+def _updates(result):
+    return [(u["mission"], u["status"]) for u in result.get("mission_updates", [])]
+
+
+def check_mission_data():
+    """Every seeded mission refers to things that exist, and can be learned."""
+    def _op(conn):
+        problems = []
+        everything = missions._load(conn, _character("Thorin", conn)["character_id"])
+        on_objects = {t for r in entities._fetch(
+            conn, "SELECT properties_override FROM object_instances "
+            "WHERE properties_override LIKE '%missions%'", ())
+            for t in json.loads(r[0]).get("missions", [])}
+        for m in everything:
+            problems += [f"{m['title']}: {p}" for p in missions.problems_with(conn, m)]
+            if not m["giver_id"] and m["title"] not in on_objects:
+                problems.append(f"{m['title']}: nobody and nothing offers it")
+            missions._view(m)
+        for title in on_objects - {m["title"] for m in everything}:
+            problems.append(f"an object offers an unknown mission {title!r}")
+        bad = {"success": [{"type": "give_item", "object": "Nothing", "to": "Nobody"}],
+               "failure": [{"type": "sneeze"}], "rewards": {"gold": -1, "objects": ["Nope"]}}
+        if len(missions.problems_with(conn, bad)) != 5:
+            problems.append(f"bad mission not caught: {missions.problems_with(conn, bad)}")
+        return problems if everything else ["no missions in the seed data"]
+
+    return _run_rolled_back(_op, "all sample missions are valid and can be found")
+
+
+def check_mission_flow():
+    """Learn from an NPC or a flyer, accept, review, abandon; several at once."""
+    def _op(conn):
+        problems = []
+        mission = game_tools.mission
+
+        def refused(label, result, expected):
+            if result.get("success") or expected not in result.get("error", ""):
+                problems.append(f"{label}: expected a refusal with {expected!r}, got {result}")
+
+        def offers(name):
+            return next(ch for ch in game_tools.get_location()["characters"]
+                        if ch["name"] == name).get("offers_missions")
+
+        if offers("Barmaid") != ["A Peace Offering"]:
+            problems.append(f"the Barmaid offers {offers('Barmaid')}")
+        refused("unknown mission", mission("accept", "Slay the Dragon"), "knows of no mission")
+        refused("flyer out of reach", mission("learn", "The Missing Crown"), "nobody here offers")
+        refused("reviewing the unlearned", mission("review", "A Peace Offering"), "not learned")
+        refused("bad action", mission("complete", "A Peace Offering"), "must be one of")
+
+        # Knowing is not accepting: meeting the goal does not count yet.
+        mission("learn", "a peace offering")
+        if _mission_status(conn) != {"A Peace Offering": "known"} or offers("Barmaid"):
+            problems.append(f"after learning: {_mission_status(conn)}")
+        game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1)
+        res = game_tools.transfer_item("Glass of Beer", "Thorin", "Knight")
+        if _updates(res) or _character("Thorin", conn)["xp"]:
+            problems.append(f"a mission that was not accepted counted: {res}")
+        mission("accept", "A Peace Offering")
+        refused("accepting twice", mission("accept", "A Peace Offering"), "already active")
+
+        # The flyer can be read but not taken; its mission stays known elsewhere.
+        _go("Town Square")
+        flyer = game_tools.inspect_entity("Flyer").get("entity", {})
+        if flyer.get("missions") != ["The Missing Crown"] or "crown" not in flyer["notes"]:
+            problems.append(f"the flyer reads {flyer}")
+        refused("taking the flyer", game_tools.transfer_item("Flyer", "here", "Thorin"),
+                "cannot be taken")
+        mission("learn", "The Missing Crown")
+        _go("The Tavern")
+        mission("accept", "The Missing Crown")
+        if _mission_status(conn) != {"A Peace Offering": "active", "The Missing Crown": "active"}:
+            problems.append(f"two active missions: {_mission_status(conn)}")
+
+        listed = mission("review")["missions"]
+        one = mission("review", "A Peace Offering")["mission"]
+        if len(listed) != 2 or one != {
+            "title": "A Peace Offering", "status": "active",
+            "description": one["description"],
+            "to_succeed": ["give Glass of Beer to Knight"],
+            "fails_if": ["Knight is defeated"], "reward": ["25 XP", "5 GP", "Trail Rations"],
+        }:
+            problems.append(f"review shows {listed} and {one}")
+        mission("abandon", "A Peace Offering")
+        if _mission_status(conn)["A Peace Offering"] != "known":
+            problems.append("abandoning did not work")
+        return problems
+
+    return _run_rolled_back(_op, "learned from NPC and flyer; accepted, reviewed, abandoned")
+
+
+def check_mission_success():
+    """Meeting the criteria completes the right mission and pays it once."""
+    def _op(conn):
+        problems = []
+
+        def wealth():
+            return (_character("Thorin", conn)["xp"], _quantity("Thorin", "Gold Pieces", conn))
+
+        def expect(label, res, updates, xp_and_gold):
+            if not res.get("success") or _updates(res) != updates or wealth() != xp_and_gold:
+                problems.append(f"{label}: expected {updates} and (xp, gold) {xp_and_gold}, "
+                                f"have {wealth()}: {res}")
+
+        done = "completed"
+        # Deliver a beer, with three other missions active as well.
+        for title in ("A Peace Offering", "A Quiet Robbery"):
+            game_tools.mission("accept", title)
+        res = game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1, 2)
+        expect("buying the beer", res, [], (0, 8))
+        res = game_tools.transfer_item("Glass of Beer", "Thorin", "Knight")
+        expect("giving the beer", res, [("A Peace Offering", done)], (25, 13))
+        if _quantity("Thorin", "Trail Rations", conn) != 1:
+            problems.append("the object reward is missing")
+        res = game_tools.transfer_item("Glass of Beer", "Thorin", "Knight")
+        expect("giving a second beer", res, [], (25, 13))
+
+        # Fetch and deliver: having the crown is not enough.
+        res = game_tools.transfer_item("Silver Crown", "Knight", "Thorin")
+        _go("Town Square")
+        game_tools.mission("accept", "The Missing Crown")
+        res = game_tools.move_character("Thorin", "The Inn")
+        expect("arriving with the crown", res, [], (25, 13))
+        res = game_tools.transfer_item("Silver Crown", "Thorin", "Nobleman")
+        expect("returning the crown", res, [("The Missing Crown", done)], (75, 43))
+
+        # Training: the fee is 10, the reward 5.
+        _go("Town Square", "Barracks")
+        game_tools.mission("accept", "Blade Work")
+        res = game_tools.update_skills("Thorin", "Dagger", 1)
+        expect("training", res, [("Blade Work", done)], (95, 38))
+
+        # A counted goal, reached in two steps; bought goods do not count.
+        _go("Town Square", "The Store")
+        game_tools.transfer_item("Torch", "Shopkeeper", "Thorin", 1)
+        res = game_tools.transfer_item("Gold Pieces", "Shopkeeper", "Thorin", None, 12)
+        expect("taking 12 gold", res, [], (95, 49))
+        view = game_tools.mission("review", "A Quiet Robbery")["mission"]
+        if "12 of 20" not in view["to_succeed"][0]:
+            problems.append(f"progress is not shown: {view}")
+        res = game_tools.transfer_item("Gold Pieces", "Shopkeeper", "Thorin", None, 8)
+        expect("taking 8 more", res, [("A Quiet Robbery", done)], (135, 57))
+        if _quantity("Thorin", "Elixir of Healing", conn) != 1:
+            problems.append("the Elixir reward is missing")
+        if set(_mission_status(conn).values()) != {done} or len(_mission_status(conn)) != 4:
+            problems.append(f"final states: {_mission_status(conn)}")
+        res = game_tools.mission("accept", "Blade Work")
+        if res.get("success"):
+            problems.append("a completed mission could be accepted again")
+        return problems
+
+    return _run_rolled_back(_op, "four missions completed; XP, gold and objects paid once")
+
+
+@mock.patch("mechanics._roll_die", lambda sides: sides)  # every attack hits
+def check_mission_failure():
+    """Rob the merchant without killing him: killing him fails the mission,
+    even when the gold is then collected."""
+    def _op(conn):
+        problems = []
+        game_tools.mission("accept", "A Quiet Robbery")
+        game_tools.mission("accept", "A Peace Offering")
+        _go("Town Square", "The Store")
+        game_tools.transfer_item("Gold Pieces", "Shopkeeper", "Thorin", None, 19)
+        _sql(conn, "UPDATE characters SET hp_current = 8 WHERE name = 'Shopkeeper'")
+        game_tools.use_object("Thorin", "Dagger", "Shopkeeper")
+        res = game_tools.combat("Thorin", "attack", "Dagger")
+        if _updates(res) != [("A Quiet Robbery", "failed")]:
+            problems.append(f"killing the merchant: {res}")
+        xp = _character("Thorin", conn)["xp"]
+        res = game_tools.transfer_item("Gold Pieces", "Shopkeeper", "Thorin", None, 41)
+        if (_updates(res) or _character("Thorin", conn)["xp"] != xp
+                or _quantity("Thorin", "Elixir of Healing", conn)):
+            problems.append(f"a failed mission was rewarded: {res}")
+        if _mission_status(conn) != {"A Quiet Robbery": "failed", "A Peace Offering": "active"}:
+            problems.append(f"states: {_mission_status(conn)}")
+        if game_tools.mission("accept", "A Quiet Robbery").get("success"):
+            problems.append("a failed mission could be accepted again")
+
+        # Success and failure met by the same action: failure wins.
+        thorin = _character("Thorin", conn)
+        both = [{"type": "defeated", "character": "Coach"}]
+        _sql(conn, "INSERT INTO missions (title, success_criteria, failure_criteria, rewards) "
+                   "VALUES ('Both', %s, %s, %s)",
+             (json.dumps(both), json.dumps(both), json.dumps({"xp": 500})))
+        _sql(conn, "INSERT INTO character_missions (character_id, mission_id, status) "
+                   "VALUES (%s, LAST_INSERT_ID(), 'active')", (thorin["character_id"],))
+        _go("Town Square", "Barracks")
+        _sql(conn, "UPDATE characters SET hp_current = 1 WHERE name = 'Coach'")
+        res = game_tools.use_object("Thorin", "Dagger", "Coach")
+        if _updates(res) != [("Both", "failed")] or _character(
+                "Thorin", conn)["xp"] != thorin["xp"] + 10:
+            problems.append(f"success and failure together: {res}")
+        return problems
+
+    return _run_rolled_back(_op, "killing the merchant fails the robbery; no reward")
 
 
 def check_looting():
@@ -1813,6 +2023,10 @@ def main():
     check("weapon training", check_training)
     check("skilled attack", check_skilled_attack)
     check("gaining xp", check_xp)
+    check("mission data", check_mission_data)
+    check("learning and accepting missions", check_mission_flow)
+    check("mission success", check_mission_success)
+    check("mission failure", check_mission_failure)
     check("live/test structure parity", check_structure_parity)
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
