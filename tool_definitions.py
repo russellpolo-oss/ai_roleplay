@@ -1,6 +1,6 @@
 """Ollama-compatible function-calling tool definitions.
 
-Six LLM-facing tools. Definitions are kept separate from the implementation
+Nine LLM-facing tools. Definitions are kept separate from the implementation
 in game_tools.py / mechanics.py.
 """
 
@@ -13,7 +13,8 @@ TOOL_DEFINITIONS = [
                 "Get the current location of the active player (Thorin): name, "
                 "description, obvious objects in the room, characters present "
                 "with descriptions, personalities, moods and mood intensity, "
-                "their recent notes, and obvious carried objects. Hidden and "
+                "their recent notes, obvious carried objects with shop prices, "
+                "what a merchant would pay the player, and exits. Hidden and "
                 "inspect-only entities are never revealed."
             ),
             "parameters": {
@@ -145,15 +146,15 @@ TOOL_DEFINITIONS = [
                     },
                     "source": {
                         "type": "string",
-                        "description": "Name of the current owner (character).",
+                        "description": "Name of the current owner: a character, or the current location (or 'here') to pick up an item lying there.",
                     },
                     "destination": {
                         "type": "string",
-                        "description": "Name of the recipient (character).",
+                        "description": "Name of the recipient: a character, or the current location (or 'here') to drop the item there.",
                     },
                     "price": {
                         "type": "integer",
-                        "description": "Optional sale price in gold pieces PER UNIT. Omit for free transfers/looting; when given, must match the seller's merchant price.",
+                        "description": "Optional sale price in gold pieces PER UNIT. Omit for free transfers/looting; when given, must match the seller's price, or the offer of a merchant buying the player's goods.",
                         "minimum": 0,
                     },
                     "quantity": {
@@ -209,11 +210,94 @@ TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_character",
+            "description": (
+                "Move a character through one exit of their current location to "
+                "the adjoining location. Refused if there is no such exit, the "
+                "way is locked and the character lacks the key, or the character "
+                "is in combat or defeated. Merchants never leave their post. "
+                "When the player moves, the result contains the new scene."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "character": {
+                        "type": "string",
+                        "description": "Name of the character who moves.",
+                    },
+                    "destination": {
+                        "type": "string",
+                        "description": "Name of the adjoining location or direction of the exit, as listed by get_location.",
+                    },
+                },
+                "required": ["character", "destination"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_skills",
+            "description": (
+                "Change a character's skill (0 to 10) with a weapon. The skill "
+                "is added to their hit rolls. Raising it is training: a trainer "
+                "such as the Coach must be present, the character must have the "
+                "weapon, and this tool also pays the trainer's fee per point, "
+                "so do not transfer gold for it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "character": {
+                        "type": "string",
+                        "description": "Name of the character whose skill changes.",
+                    },
+                    "object": {
+                        "type": "string",
+                        "description": "The weapon, e.g. 'Dagger' or 'fists'.",
+                    },
+                    "change": {
+                        "type": "integer",
+                        "description": "Points to add (1 for one training) or, if negative, to remove.",
+                    },
+                },
+                "required": ["character", "object", "change"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_xp",
+            "description": (
+                "Add experience points to a character. XP for defeating an NPC "
+                "is awarded automatically (see 'xp_gained' in attack results): "
+                "never call this for a defeat, only for other achievements."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "character": {
+                        "type": "string",
+                        "description": "Name of the character who earns the XP.",
+                    },
+                    "change": {
+                        "type": "integer",
+                        "description": "XP to add to the current total.",
+                    },
+                },
+                "required": ["character", "change"],
+            },
+        },
+    },
 ]
 
 
 def get_tool_definitions() -> list:
-    """Return a copy of the six tool definitions for the Ollama chat API."""
+    """Return a copy of the nine tool definitions for the Ollama chat API."""
     return [dict(t) for t in TOOL_DEFINITIONS]
 
 
@@ -228,5 +312,8 @@ def get_tool_function(name):
         "use_object": game_tools.use_object,
         "transfer_item": game_tools.transfer_item,
         "combat": game_tools.combat,
+        "move_character": game_tools.move_character,
+        "update_skills": game_tools.update_skills,
+        "update_xp": game_tools.update_xp,
     }
     return functions.get(name)

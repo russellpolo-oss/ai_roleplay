@@ -19,7 +19,7 @@ import re
 import database
 import entities
 
-# Attack rules. To hit: d20 + weapon "hit" must be GREATER than the target's
+# Attack rules. To hit: d20 + weapon "hit" + the attacker's skill must be GREATER than the target's
 # armor class (base + the "armor_class" of any armor worn). Damage: the weapon's
 # "damage" property, "dXX+YY", where either part may be omitted.
 HIT_DIE = 20
@@ -68,13 +68,13 @@ def _parse_damage(spec) -> tuple:
 
 
 def _armor_class(conn, character: dict) -> int:
-    """Base armor class plus worn armor. Carried armor counts as worn: the
-    transfer rules allow only one piece per character."""
-    return BASE_ARMOR_CLASS + sum(
+    """Base armor class plus worn armor. Carried armor counts as worn; a
+    merchant with several pieces wears the best one, never the shop stock."""
+    return BASE_ARMOR_CLASS + max((
         _int_property({**item["properties"], **item["properties_override"]}, "armor_class")
         for item in entities.objects_in_inventory(character["inventory_id"], conn=conn)
-        if (item["category"] or "").lower() == "armor" and item["quantity"] > 0
-    )
+        if (item["category"] or "").lower() == "armor" and not _non_transferable(item)
+    ), default=0)
 
 
 def _resolve_usable_object(conn, character: dict, name: str) -> dict:
@@ -100,21 +100,44 @@ def _resolve_usable_object(conn, character: dict, name: str) -> dict:
         **obj, "properties": {**obj["properties"], **obj["properties_override"]}}}
 
 
+def resolve_weapon(conn, character: dict, name: str, must_hold: bool) -> dict:
+    """Resolve a weapon by any name the character could use for it ("fists",
+    "Dagger #3"...). Different copies of one weapon type share a skill, so
+    they are not ambiguous here."""
+    if name.strip().lower() in UNARMED_ALIASES:
+        name = UNARMED_OBJECT_NAME
+    held = entities.match_objects(
+        entities.objects_in_inventory(character["inventory_id"], conn=conn), name)
+    if held and len({o["object_id"] for o in held}) == 1:
+        obj = held[0]
+    else:
+        resolved = (_resolve_usable_object(conn, character, name) if must_hold
+                    else entities.resolve_object_definition(name, conn=conn))
+        if not resolved.get("success"):
+            return resolved
+        obj = resolved["object"]
+    if (obj["category"] or "").lower() != "weapon":
+        return {"success": False, "error": f"'{obj['name']}' is not a weapon."}
+    return {"success": True, "object": obj}
+
+
 def _non_transferable(obj: dict) -> bool:
     return "non-transferable" in entities.parse_property_flags(obj["properties_override"])
 
 
-def _roll_attack(conn, weapon_props: dict, target: dict) -> tuple:
-    """Roll one attack. Returns (hit, damage, rolls); `rolls` is the
+def _roll_attack(conn, weapon_props: dict, target: dict, skill: int = 0) -> tuple:
+    """Roll one attack; `skill` is the attacker's skill with the weapon. Returns (hit, damage, rolls); `rolls` is the
     breakdown reported in tool results. Damage is 0 on a miss."""
     hit_roll = _roll_die(HIT_DIE)
     hit_modifier = _int_property(weapon_props, "hit")
     armor_class = _armor_class(conn, target)
-    hit = hit_roll + hit_modifier > armor_class
+    hit_total = hit_roll + hit_modifier + skill
+    hit = hit_total > armor_class
     rolls = {
         "hit_roll": hit_roll,
         "hit_modifier": hit_modifier,
-        "hit_total": hit_roll + hit_modifier,
+        "skill_bonus": skill,
+        "hit_total": hit_total,
         "target_armor_class": armor_class,
     }
     if not hit:
@@ -217,12 +240,16 @@ def _use_attack(conn, character, weapon, target_name):
     target = resolved["character"]
     if target["character_id"] == character["character_id"]:
         return self_error
+    if target["location_id"] != character["location_id"]:
+        return {"success": False, "error": f"{target['name']} is not here."}
 
     weapon_name = weapon["name"]
     state = _set_combat_active(conn, character, target, weapon_name) or {}
     already_open = state.pop("already_open", False)
 
-    hit, damage, rolls = _roll_attack(conn, weapon["properties"], target)
+    hit, damage, rolls = _roll_attack(
+        conn, weapon["properties"], target,
+        int(character["skills"].get(weapon_name.lower(), 0)))
     new_hp = target["hp_current"]
     halved = []
     if hit:
@@ -256,10 +283,20 @@ def _use_attack(conn, character, weapon, target_name):
         _summary(conn, character["character_id"], target["character_id"],
                  reason, actor_won=True)
 
+    # The player earns an NPC's xp value once, by the blow that defeats them.
+    xp_gained = 0
+    if (defeated and target["hp_current"] > 0
+            and character["character_type"] == "player"
+            and target["character_type"] != "player"):
+        xp_gained = target["xp"]
+        _add_xp(conn, character["character_id"], xp_gained)
+
     message = f"{character['name']} attacks {target['name']} with {weapon_name}"
     message += f" for {damage} damage." if hit else " but misses."
     if defeated:
         message += f" {target['name']} is defeated."
+        if xp_gained:
+            message += f" {character['name']} gains {xp_gained} XP."
         if ended:
             message += " Combat ends."
     elif not already_open:
@@ -276,10 +313,25 @@ def _use_attack(conn, character, weapon, target_name):
         "target_hp_current": new_hp,
         "target_hp_max": target["hp_max"],
         "target_defeated": defeated,
+        "xp_gained": xp_gained,
         "combat": _combat_status_dict(
             character["name"], state.get("turn") or target["name"], ended=ended),
         "message": message,
     }
+
+
+def _add_xp(conn, character_id, change):
+    """Add to a character's xp (never below 0). Returns the new total."""
+    rows = entities._fetch(
+        conn, "SELECT xp FROM characters WHERE character_id = %s FOR UPDATE", (character_id,))
+    total = max(0, rows[0][0] + change)
+    cursor = conn.cursor()
+    try:
+        cursor.execute("UPDATE characters SET xp = %s WHERE character_id = %s",
+                       (total, character_id))
+    finally:
+        cursor.close()
+    return total
 
 
 def _status_for(hp_current):
@@ -634,9 +686,6 @@ def _write_combat_marker(conn, state):
     inventory_contents.quantity = 1 encoding 'fight open' (the row's
     presence alone signals open, per the quantity > 0 CHECK)."""
     import json as _json
-    # resolve_location(name=None) ignores conn and reads the player's location
-    # on the shared connection; the inventory_id it returns is still valid for
-    # the txn connection (locations are not rewritten mid-fight).
     loc = entities.resolve_location()
     if not loc.get("success"):
         return
@@ -673,10 +722,6 @@ def _set_combat_active(conn, character, target, weapon_name):
     fight and hands the turn to the DEFENDER (the attacker just struck). If a
     fight is already open, its state is preserved (turn order untouched) and
     the result carries 'already_open' so callers don't re-announce the start."""
-    # resolve_location(name=None) resolves the active player's location via the
-    # shared connection and ignores the conn parameter; passing the txn conn
-    # would make the subsequent marker lookup fail (the marker was written on
-    # that conn, so the shared read cannot see it).
     loc = entities.resolve_location()
     if not loc.get("success"):
         return None
@@ -722,10 +767,6 @@ def _read_combat_state_txn(conn):
 
 
 def _read_combat_state():
-    # resolve_location(name=None) resolves the active player's location via
-    # the shared connection; it cannot be given a transaction conn, so the
-    # location lookup happens on the default connection and the marker read
-    # inside the transaction reuses that inventory_id.
     loc = entities.resolve_location()
     if not loc.get("success"):
         return None
@@ -836,7 +877,7 @@ def combat_move(character=None, action="attack", weapon=None, target=None):
 
         payload = {key: result[key] for key in (
             "success", "effect", "weapon", "target", "hit", "damage", "rolls",
-            "target_hp_current", "target_defeated", "message")}
+            "target_hp_current", "target_defeated", "xp_gained", "message")}
         if result["combat"]["ended"]:
             return {**payload, "in_combat": False, "turn": None}
 

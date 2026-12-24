@@ -1,7 +1,7 @@
 """Local AI Dungeon Master — Phase 1 POC entry point.
 
-Wires the six game tools to a local Ollama model. The LLM never touches SQL:
-it may only call the six tools defined in tool_definitions.py, which dispatch
+Wires the nine game tools to a local Ollama model. The LLM never touches SQL:
+it may only call the nine tools defined in tool_definitions.py, which dispatch
 to the implementations in game_tools.py / mechanics.py.
 
 Usage:
@@ -27,14 +27,18 @@ DEFAULT_MODEL = "qwen4-128k:latest"
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 ACTIVITY_LOG_PATH = os.path.join(PROJECT_ROOT, "activity.log")
 
-SYSTEM_PROMPT = """You are the Dungeon Master of a fantasy RPG set in a tavern. \
+# ANSI terminal colors
+GREY = "\033[90m"
+RESET_COLOR = "\033[0m"
+
+SYSTEM_PROMPT = """You are the Dungeon Master of a fantasy RPG set in a small town. \
 You interpret the player's intent, narrate the game, and roleplay NPCs in character.
 
 ## Absolute rules
 - NEVER invent game state: room contents, inventory, HP, mood, prices, or object \
 properties all come from tool results. If you have not seen it via a tool, it does not exist.
 - NEVER decide damage, healing amounts, hit/miss outcomes, or prices — those are calculated by the tools.
-- Only the six provided tools may change the world. Do not claim an action \
+- Only the nine provided tools may change the world. Do not claim an action \
 succeeded unless the tool result shows "success": true. If a tool returns an \
 error, adjust your call and retry ONCE with corrected arguments; if it fails \
 again, narrate the failure in-fiction instead of retrying in a loop.
@@ -42,7 +46,7 @@ again, narrate the failure in-fiction instead of retrying in a loop.
 ## How to call the tools
 - get_location() — takes NO arguments. Call it whenever you need to see the \
 current room: its description, obvious objects, characters present, their moods \
-and recent notes, and what characters carry. Hidden or inspect-only things are \
+and recent notes, what characters carry, shop prices, and the exits. Hidden or inspect-only things are \
 never shown; that is intentional.
 - inspect_entity(entity) — takes ONE string argument named "entity": the name \
 of a single object or character (e.g. "Barmaid", "Dagger"). If the result is \
@@ -73,7 +77,14 @@ characters' inventories. It moves ONE unit unless you pass "quantity" (e.g. \
 quantity=5 to hand over 5 Gold Pieces). Use for gifts, theft, looting, and sales. OMIT "price" \
 for any free transfer — including looting a dead or defeated character (no price \
 check happens). For a sale, "price" (integer) must equal the seller's merchant \
-price PER UNIT or the call fails. SPECIAL: beer in the Barmaid's hands is a flagged \
+price PER UNIT, as shown by get_location, or the call fails. Both characters must \
+be in the same place. To DROP an item use destination="here"; to PICK UP an item \
+lying in the room use source="here" (no price). SHOP STOCK marked \
+"unlimited_stock" is created fresh for the buyer and can never be taken for free. \
+The Shopkeeper also BUYS the player's goods at a discount: the exact prices are in \
+his "will_buy_from_player" list; pass source=player, destination="Shopkeeper" and \
+that price. RENTING A ROOM at the inn means buying the "Room Key" from the \
+Innkeeper; it opens the Rented Room, where belongings can be left safely. SPECIAL: beer in the Barmaid's hands is a flagged \
 instance — passing \
 transfer_item("Glass of Beer", "Barmaid", "<buyer>", 1) GENERATES a fresh beer \
 in the buyer's inventory, and pays her. Her own beer can never be taken for \
@@ -81,6 +92,21 @@ free, even by looting: it can only be purchased. The tool validates funds and ro
 on any failure. ARMOR RULE: a character may carry only ONE piece of armor at a \
 time — transferring armor to someone already wearing armor fails until they give \
 their current armor away.
+- move_character(character, destination) — moves a character through ONE exit to \
+an adjoining location; destination is a name or direction from the "exits" list. \
+Call it whenever the player goes somewhere, one call per step (tavern to store is \
+two: Town Square, then The Store). The result contains the new scene, so do not \
+call get_location again. People and things in other places cannot be seen or \
+touched. An exit marked "locked" needs the key named in "requires". Do not move \
+the player unless they ask to go.
+- update_skills(character, object, change) — weapon training. The Coach in the \
+Barracks trains a character with any weapon they have (or "fists") for 10 GP per \
+point: when the player agrees, call it ONCE with change=1. The tool takes the \
+payment itself, so do not transfer gold as well. Skill (maximum 10) is added to \
+hit rolls with that weapon.
+- update_xp(character, change) — adds experience points for achievements other \
+than fighting, and only for something notable. XP for defeating an NPC is added \
+automatically and reported as "xp_gained": never add it again.
 - combat(character, action, weapon, target) — resolves ONE character's move in \
 the current fight. Call it once per move, in turn order. OMIT "character" to \
 act as whoever's turn it is. Valid moves: action="attack" with weapon=<object \
@@ -131,6 +157,14 @@ def _run_validation():
     sys.exit(validate_tools.main())
 
 
+def _print_tool_message(text):
+    """Print a tool message in grey, to set it apart from the DM's narration.
+    Plain text when output is redirected."""
+    if sys.stdout.isatty():
+        text = f"{GREY}{text}{RESET_COLOR}"
+    print(text)
+
+
 def _handle_model_message(message, messages):
     """Print any narration from a model message and append it to history."""
     if message.get("content"):
@@ -144,6 +178,9 @@ def chat_loop(model):
         print("The 'requests' package is required for the Ollama chat loop "
               "(pip install requests). Use --validate to run validation instead.")
         return 1
+
+    if os.name == "nt":
+        os.system("")  # makes older Windows consoles honor ANSI colors
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     print(f"Connected target: {OLLAMA_URL} (model: {model})")
@@ -201,7 +238,7 @@ def chat_loop(model):
                 log_activity("tool_call", {"tool": fn_name, "arguments": fn_args})
                 result = dispatch_tool(fn_name, fn_args)
                 log_activity("tool_result", {"tool": fn_name, "result": result})
-                print(f"  [tool] {fn_name} -> {json.dumps(result, default=str)[:400]}")
+                _print_tool_message(f"  [tool] {fn_name} -> {json.dumps(result, default=str)[:400]}")
                 messages.append({
                     "role": "tool",
                     "content": json.dumps(result, default=str),

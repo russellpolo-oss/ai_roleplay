@@ -46,6 +46,9 @@ EXPECTED_TOOLS = {
     "use_object": ["character", "object", "target"],
     "transfer_item": ["object", "source", "destination"],  # + optional price
     "combat": ["action"],
+    "move_character": ["character", "destination"],
+    "update_skills": ["character", "object", "change"],
+    "update_xp": ["character", "change"],
 }
 
 
@@ -68,6 +71,9 @@ def check_signatures():
         "use_object": ["character", "object", "target"],
         "transfer_item": ["object", "source", "destination", "price", "quantity"],
         "combat": ["character", "action", "weapon", "target"],
+        "move_character": ["character", "destination"],
+        "update_skills": ["character", "object", "change"],
+        "update_xp": ["character", "change"],
     }
     for name, params in expected_params.items():
         fn = getattr(game_tools, name, None)
@@ -116,6 +122,8 @@ def check_tool_definitions():
         type_checks = {
             "interact": {"new_mood_intensity": "integer"},
             "transfer_item": {"price": "integer", "quantity": "integer"},
+            "update_skills": {"change": "integer"},
+            "update_xp": {"change": "integer"},
         }
         for prop, expected_type in type_checks.get(name, {}).items():
             actual = props.get(prop, {}).get("type")
@@ -144,7 +152,7 @@ REQUIRED_TABLES = {
     "characters": ["character_id", "name", "character_type", "description", "personality",
                    "location_id", "inventory_id", "strength", "dexterity", "constitution",
                    "intelligence", "wisdom", "charisma", "hp_current", "hp_max",
-                   "status", "mood", "mood_intensity"],
+                   "status", "mood", "mood_intensity", "level", "xp", "skills"],
     "character_notes": ["note_id", "character_id", "created_at", "source", "note"],
     "location_exits": ["exit_id", "source_location_id", "direction",
                        "destination_location_id", "description"],
@@ -225,6 +233,11 @@ def check_starting_world():
                 barmaid["character"]["character_id"], beer["object"]["object_id"])
             if price != 1:
                 problems.append(f"Barmaid beer price {price}, expected 1")
+    progress = {r[0]: r[1:] for r in database.fetch_all("SELECT name, level, xp FROM characters")}
+    for name, actual in progress.items():
+        expected = {"Thorin": (1, 0), "Knight": (3, 100)}.get(name, (1, 10))
+        if actual != expected:
+            problems.append(f"{name} (level, xp) is {actual}, expected {expected}")
     ok = not problems
     return ok, "; ".join(problems) if problems else "Thorin, Knight, Barmaid starting state verified"
 
@@ -339,11 +352,8 @@ class _RollbackOuter(MySQLError):
 def _rollback_outer(op):
     """Run op() inside database.transaction and always roll it back.
 
-    A plain Python exception raised inside the transaction callback would
-    propagate WITHOUT triggering database.transaction's MySQLError rollback
-    path, silently COMMITTING the changes. Raising a MySQLError subclass
-    guarantees the rollback; database.transaction re-raises it wrapped as
-    database.DatabaseError, which is also caught here.
+    _RollbackOuter drives the rollback; database.transaction re-raises it
+    wrapped as database.DatabaseError, which is caught here.
     """
     box = {}
 
@@ -704,7 +714,9 @@ def check_no_duplication():
                     conn, "SELECT c.name FROM characters c "
                     "JOIN inventory_contents ic ON ic.inventory_id = c.inventory_id "
                     "JOIN object_instances oi ON oi.instance_id = ic.instance_id "
-                    "WHERE oi.properties_override LIKE '%generate_on_sale%'", ())]
+                    "JOIN objects o ON o.object_id = oi.object_id "
+                    "WHERE oi.properties_override LIKE '%generate_on_sale%' "
+                    "AND o.name = 'Glass of Beer'", ())]
             shared = entities._fetch(
                 conn, "SELECT instance_id FROM inventory_contents "
                 "GROUP BY instance_id HAVING COUNT(*) > 1", ())
@@ -853,6 +865,454 @@ def check_drop_to_room():
     problems = _rollback_outer(_op)
     ok = not problems
     return ok, "; ".join(problems) if problems else "drop-to-room moves item to location inventory"
+
+
+def _place(name, conn=None):
+    char = entities.resolve_character(name, conn=conn)["character"]
+    return entities.location_by_id(char["location_id"], conn=conn)["name"]
+
+
+def _go(*places):
+    """Walk Thorin through a series of locations; returns the last result."""
+    for place in places:
+        result = game_tools.move_character("Thorin", place)
+        if not result.get("success"):
+            raise _RollbackOuter([f"could not go to {place}: {result}"])
+    return result
+
+
+def _run_rolled_back(op, ok_detail):
+    """Run op(conn) -> list of problems in a transaction that is undone."""
+    def _op(conn):
+        raise _RollbackOuter(op(conn))
+
+    problems = _rollback_outer(_op)
+    if problems is None:
+        return False, "check produced no result (database error, see activity.log)"
+    return not problems, "; ".join(problems) if problems else ok_detail
+
+
+def check_transaction_rollback():
+    """An ordinary Python error inside a transaction must undo its writes."""
+    def _op(conn):
+        cursor = conn.cursor()
+        cursor.execute("UPDATE characters SET hp_current = 1 WHERE name = 'Thorin'")
+        cursor.close()
+        raise ValueError("simulated crash")
+
+    before = entities.resolve_character("Thorin")["character"]["hp_current"]
+    try:
+        database.transaction(_op)
+        return False, "the error was swallowed"
+    except ValueError:
+        pass
+    database.transaction(lambda conn: None)  # must not commit leftovers
+    after = entities.resolve_character("Thorin")["character"]["hp_current"]
+    return after == before, f"HP {before} before and {after} after a crashed transaction"
+
+
+def check_movement():
+    """Thorin can walk to every open location and back, and each room shows
+    its own description, exits and occupants."""
+    def _op(conn):
+        problems = []
+        square = {"The Tavern", "The Store", "The Inn", "Barracks"}
+        for destination, name, exits, others in [
+            ("outside", "Town Square", square, set()),
+            ("the store", "The Store", {"Town Square"}, {"Shopkeeper"}),
+            ("Town Square", "Town Square", square, set()),
+            ("inn", "The Inn", {"Town Square", "Rented Room"}, {"Innkeeper"}),
+            ("outside", "Town Square", square, set()),
+            ("south", "Barracks", {"Town Square"}, {"Coach"}),
+            ("Town Square", "Town Square", square, set()),
+            ("The Tavern", "The Tavern", {"Town Square"}, {"Knight", "Barmaid"}),
+        ]:
+            scene = _go(destination)["scene"]
+            seen = (scene["location"]["name"], {e["destination"] for e in scene["exits"]},
+                    {ch["name"] for ch in scene["characters"]} - {"Thorin"})
+            if seen != (name, exits, others):
+                problems.append(f"going {destination!r}: saw {seen}, "
+                                f"expected {(name, exits, others)}")
+            if scene != game_tools.get_location():
+                problems.append(f"the scene in {name} differs from get_location")
+
+        # NPCs can move too, and leave the room they were in.
+        game_tools.move_character("Knight", "Town Square")
+        if _place("Knight", conn) != "Town Square" or "Knight" in {
+                ch["name"] for ch in game_tools.get_location()["characters"]}:
+            problems.append("the Knight did not leave the tavern")
+        return problems
+
+    ok, detail = _run_rolled_back(_op, "all locations connect; rooms show their own occupants")
+    if not ok:
+        return ok, detail
+
+    # A saved move must be visible to the very next read.
+    try:
+        game_tools.get_location()
+        game_tools.move_character("Thorin", "Town Square")
+        seen = game_tools.get_location()["location"]["name"]
+    finally:
+        game_tools.move_character("Thorin", "The Tavern")
+    if seen != "Town Square" or _place("Thorin") != "The Tavern":
+        return False, f"after a saved move get_location showed {seen}, then {_place('Thorin')}"
+    return ok, detail
+
+
+def check_movement_restrictions():
+    """Moves that must be refused, and no reaching into other rooms."""
+    def _op(conn):
+        problems = []
+
+        def refused(label, result, expected):
+            if result.get("success") or expected not in result.get("error", ""):
+                problems.append(f"{label}: expected a refusal with {expected!r}, got {result}")
+
+        move = game_tools.move_character
+        refused("non-adjacent", move("Thorin", "The Store"), "Exits: Town Square")
+        refused("unknown place", move("Thorin", "Mordor"), "no way from here")
+        refused("merchant", move("Barmaid", "Town Square"), "will not leave")
+
+        _go("Town Square")
+        refused("remote gift", game_tools.transfer_item("Dagger", "Thorin", "Knight"),
+                "not in the same place")
+        refused("remote drop", game_tools.transfer_item("Dagger", "Thorin", "The Tavern"),
+                "not in The Tavern")
+        refused("remote purchase",
+                game_tools.transfer_item("Glass of Beer", "Barmaid", "Thorin", 1),
+                "not in the same place")
+        refused("remote attack", game_tools.use_object("Thorin", "Dagger", "Knight"), "not here")
+        refused("remote talk", game_tools.interact("Barmaid", "waves", "happy", 5),
+                "not in the current location")
+
+        _go("The Inn")
+        refused("locked room", move("Thorin", "Rented Room"), "needs a Room Key")
+
+        _go("Town Square", "The Tavern")
+        game_tools.use_object("Thorin", "fists", "Knight")
+        refused("leaving a fight", move("Thorin", "Town Square"), "in combat")
+        refused("opponent leaving", move("Knight", "Town Square"), "in combat")
+        game_tools.combat("Thorin", "flee")
+        if not move("Thorin", "Town Square").get("success"):
+            problems.append("could not leave after fleeing the fight")
+
+        cursor = conn.cursor()
+        cursor.execute("UPDATE characters SET hp_current = 0 WHERE name = 'Thorin'")
+        cursor.close()
+        refused("defeated", move("Thorin", "The Tavern"), "defeated")
+        if _place("Thorin", conn) != "Town Square":
+            problems.append("a refused move changed the location")
+        return problems
+
+    return _run_rolled_back(_op, "locked, distant, mid-fight and remote actions refused")
+
+
+def check_store_purchase():
+    """Thorin walks to the store and buys what he can afford."""
+    def _op(conn):
+        problems = []
+        gold = lambda name: _quantity(name, "Gold Pieces", conn)
+        scene = _go("Town Square", "The Store")["scene"]
+        keeper = next(ch for ch in scene["characters"] if ch["name"] == "Shopkeeper")
+        prices = {o["name"]: o["price"] for o in keeper["carried_objects"] if "price" in o}
+        purse = gold("Thorin")
+        affordable = {n for n, p in prices.items() if p <= purse}
+        if not affordable or affordable == set(prices):
+            problems.append(f"want goods both in and out of reach of {purse} GP: {prices}")
+        if not all(o.get("unlimited_stock") for o in keeper["carried_objects"] if "price" in o):
+            problems.append(f"not all goods are generate_on_sale: {keeper['carried_objects']}")
+        if any(o["name"] == "Shop Ledger" for o in keeper["carried_objects"]):
+            problems.append("the hidden Shop Ledger is on display")
+
+        shop_gold = gold("Shopkeeper")
+        cost = prices["Club"] + 2 * prices["Torch"]
+        for args in (("Club", "Shopkeeper", "Thorin", prices["Club"]),
+                     ("Torch", "Shopkeeper", "Thorin", prices["Torch"], 2)):
+            res = game_tools.transfer_item(*args)
+            if not res.get("success"):
+                problems.append(f"buying {args[0]} failed: {res}")
+        if (gold("Thorin"), gold("Shopkeeper")) != (purse - cost, shop_gold + cost):
+            problems.append(f"gold after paying {cost}: {gold('Thorin')}, {gold('Shopkeeper')}")
+        bought = _held("Thorin", "Club", conn) + _held("Thorin", "Torch", conn)
+        if [(o["quantity"], o["properties_override"]) for o in bought] != [(1, {}), (2, {})]:
+            problems.append(f"bought goods are wrong: {bought}")
+        if (_quantity("Shopkeeper", "Club", conn), _quantity("Shopkeeper", "Torch", conn)) != (1, 1):
+            problems.append("the shop's own stock changed")
+
+        # Too expensive, wrong price, and no stealing the stock.
+        purse = gold("Thorin")
+        for args, expected in (
+            (("Battle Axe", "Shopkeeper", "Thorin", prices["Battle Axe"]), "cannot afford"),
+            (("Rope", "Shopkeeper", "Thorin", prices["Rope"] + 1), "Price mismatch"),
+            (("Rope", "Shopkeeper", "Thorin"), "only be purchased"),
+        ):
+            res = game_tools.transfer_item(*args)
+            if res.get("success") or expected not in res.get("error", ""):
+                problems.append(f"{args}: expected {expected!r}, got {res}")
+        if gold("Thorin") != purse or _held("Thorin", "Rope", conn):
+            problems.append("a refused purchase changed something")
+
+        # Bought goods work: the club hits for d4+1.
+        dice = [20, 4]
+        with mock.patch("mechanics._roll_die", lambda sides: dice.pop(0)):
+            res = game_tools.use_object("Thorin", "Club", "Shopkeeper")
+        if res.get("damage") != 5 or res["rolls"]["target_armor_class"] != 5:
+            problems.append(f"club attack (shop armor must not protect): {res}")
+        return problems
+
+    return _run_rolled_back(_op, "buys affordable goods; others refused; stock is unlimited")
+
+
+def check_store_selling():
+    """The Shopkeeper buys surplus goods, always below their value."""
+    def _op(conn):
+        problems = []
+        gold = lambda name: _quantity(name, "Gold Pieces", conn)
+        scene = _go("Town Square", "The Store")["scene"]
+        keeper = next(ch for ch in scene["characters"] if ch["name"] == "Shopkeeper")
+        offers = {o["name"]: o["price"] for o in keeper["will_buy_from_player"]}
+        values = {o["label"]: o["value"] for o in entities.objects_in_inventory(
+            entities.resolve_character("Thorin", conn=conn)["character"]["inventory_id"],
+            conn=conn)}
+        if not offers or any(not 0 < p < values[n] for n, p in offers.items()):
+            problems.append(f"offers {offers} are not a discount on {values}")
+        if "Gold Pieces" in offers:
+            problems.append("he offers to buy gold")
+
+        purse, till = gold("Thorin"), gold("Shopkeeper")
+        res = game_tools.transfer_item(
+            "Leather Armor", "Thorin", "Shopkeeper", offers["Leather Armor"] + 1)
+        if res.get("success") or f"pays {offers['Leather Armor']} GP" not in res.get("error", ""):
+            problems.append(f"overpriced sale: {res}")
+        for item in ("Leather Armor", "Dagger"):
+            res = game_tools.transfer_item(item, "Thorin", "Shopkeeper", offers[item])
+            if not res.get("success"):
+                problems.append(f"selling {item} failed: {res}")
+        earned = offers["Leather Armor"] + offers["Dagger"]
+        if (gold("Thorin"), gold("Shopkeeper")) != (purse + earned, till - earned):
+            problems.append(f"gold after earning {earned}: {gold('Thorin')}, {gold('Shopkeeper')}")
+        if _held("Thorin", "Dagger", conn) or not _held("Shopkeeper", "Dagger", conn):
+            problems.append("the dagger did not change hands")
+
+        # A torch is worth too little, and the Innkeeper buys nothing.
+        game_tools.transfer_item("Torch", "Shopkeeper", "Thorin", 1)
+        res = game_tools.transfer_item("Torch", "Thorin", "Shopkeeper", 1)
+        if "not interested" not in res.get("error", ""):
+            problems.append(f"selling a torch at full price: {res}")
+        _go("Town Square", "The Inn")
+        res = game_tools.transfer_item("Potion #8", "Thorin", "Innkeeper", 2)
+        if res.get("success"):
+            problems.append(f"the Innkeeper bought goods: {res}")
+        return problems
+
+    return _run_rolled_back(_op, "buys goods at a discount and pays for them")
+
+
+def check_rented_room():
+    """Paying the Innkeeper opens the room; items left there stay there."""
+    def _op(conn):
+        problems = []
+
+        def room_door(scene):
+            return next(e for e in scene["exits"] if e["destination"] == "Rented Room")
+
+        scene = _go("Town Square", "The Inn")["scene"]
+        if not room_door(scene).get("locked"):
+            problems.append(f"the room is not locked: {scene['exits']}")
+        keeper = next(ch for ch in scene["characters"] if ch["name"] == "Innkeeper")
+        price = next(o["price"] for o in keeper["carried_objects"] if o["name"] == "Room Key")
+        purse = _quantity("Thorin", "Gold Pieces", conn)
+        res = game_tools.transfer_item("Room Key", "Innkeeper", "Thorin", price)
+        if not res.get("success") or _quantity("Thorin", "Gold Pieces", conn) != purse - price:
+            problems.append(f"renting the room failed: {res}")
+        if room_door(game_tools.get_location()).get("locked"):
+            problems.append("the room is still shown as locked with the key in hand")
+
+        # Leave three items (two of them armor), go away, and come back.
+        _go("upstairs")
+        for item, place in (("Dagger", "here"), ("Leather Armor", "Rented Room"),
+                            ("Healing potion", "the floor")):
+            res = game_tools.transfer_item(item, "Thorin", place)
+            if not res.get("success"):
+                problems.append(f"dropping {item} at {place!r} failed: {res}")
+        _go("downstairs")
+        res = game_tools.transfer_item("Dagger", "Rented Room", "Thorin")
+        if res.get("success"):
+            problems.append("took the dagger from outside the room")
+        _go("Town Square", "The Inn")
+        scene = _go("Rented Room")["scene"]
+        lying = {o["name"] for o in scene["objects_in_room"]}
+        if lying != {"Dagger", "Leather Armor", "Potion"}:
+            problems.append(f"objects in the room on return: {lying}")
+
+        for item, place in (("Dagger", "here"), ("Leather Armor", "Rented Room"),
+                            ("Potion", "the room")):
+            res = game_tools.transfer_item(item, place, "Thorin")
+            if not res.get("success"):
+                problems.append(f"picking up {item} from {place!r} failed: {res}")
+        if game_tools.get_location()["objects_in_room"]:
+            problems.append("the room is not empty after retrieval")
+        healing = _held("Thorin", "Healing potion", conn)
+        if not _held("Thorin", "Dagger", conn) or [
+                o["properties_override"] for o in healing] != [{"health": 5}]:
+            problems.append("retrieved items are missing or changed")
+
+        # Without the key the door is locked again.
+        game_tools.transfer_item("Room Key", "Thorin", "here")
+        _go("downstairs")
+        if game_tools.move_character("Thorin", "Rented Room").get("success"):
+            problems.append("entered without the key")
+        return problems
+
+    return _run_rolled_back(_op, "room opens once paid for; stored items can be retrieved")
+
+
+def _sql(conn, statement, params=()):
+    cursor = conn.cursor()
+    cursor.execute(statement, params)
+    cursor.close()
+
+
+def _character(name, conn):
+    return entities.resolve_character(name, conn=conn)["character"]
+
+
+def check_training():
+    """The Coach raises weapon skills for 10 GP a point, up to 10."""
+    def _op(conn):
+        problems = []
+
+        def state():
+            return (_character("Thorin", conn)["skills"], _quantity("Thorin", "Gold Pieces", conn),
+                    _quantity("Coach", "Gold Pieces", conn))
+
+        def refused(label, result, expected):
+            if result.get("success") or expected not in result.get("error", ""):
+                problems.append(f"{label}: expected a refusal with {expected!r}, got {result}")
+
+        train = game_tools.update_skills
+        refused("no trainer here", train("Thorin", "Dagger", 1), "nobody here who can train")
+
+        scene = _go("Town Square", "Barracks")["scene"]
+        coach = next(ch for ch in scene["characters"] if ch["name"] == "Coach")
+        if [(o["name"], o.get("price")) for o in coach["carried_objects"]] != [
+                ("Weapon Training", 10)]:
+            problems.append(f"the Coach does not show his fee: {coach['carried_objects']}")
+        refused("weapon not owned", train("Thorin", "Sword", 1), "does not have")
+        refused("not a weapon", train("Thorin", "Leather Armor", 1), "not a weapon")
+        refused("change of 0", train("Thorin", "Dagger", 0), "non-zero integer")
+        refused("change as text", train("Thorin", "Dagger", "+1"), "non-zero integer")
+        refused("paying by transfer",
+                game_tools.transfer_item("Weapon Training", "Coach", "Thorin", 10),
+                "update_skills")
+        if state() != ({}, 10, 0):
+            problems.append(f"refusals changed something: {state()}")
+
+        res = train("Thorin", "Dagger", 1)
+        if not res.get("success") or state() != ({"dagger": 1}, 0, 10):
+            problems.append(f"after training: {state()}: {res}")
+        refused("no gold left", train("Thorin", "Dagger", 1), "cannot afford")
+
+        # Several weapons, several points at once, and the maximum.
+        _sql(conn, "UPDATE inventory_contents ic JOIN object_instances oi USING (instance_id) "
+                   "JOIN objects o USING (object_id) SET ic.quantity = 500 "
+                   "WHERE o.name = 'Gold Pieces' AND ic.inventory_id = %s",
+             (_character("Coach", conn)["inventory_id"],))
+        game_tools.transfer_item("Gold Pieces", "Coach", "Thorin", None, 200)
+        train("Thorin", "fists", 2)
+        train("Thorin", "dagger", 9)
+        if state() != ({"dagger": 10, "hands": 2}, 90, 410):
+            problems.append(f"after more training: {state()}")
+        refused("beyond the maximum", train("Thorin", "Dagger", 1), "maximum is 10")
+        train("Thorin", "Dagger", -3)
+        if state() != ({"dagger": 7, "hands": 2}, 90, 410):
+            problems.append(f"after losing 3 points: {state()}")
+        shown = next(ch for ch in game_tools.get_location()["characters"]
+                     if ch["name"] == "Thorin")
+        if shown.get("skills") != {"dagger": 7, "hands": 2}:
+            problems.append(f"get_location shows skills {shown.get('skills')}")
+        return problems
+
+    return _run_rolled_back(_op, "training costs 10 GP a point, needs the weapon, stops at 10")
+
+
+def check_skilled_attack():
+    """Skill is added to the hit roll, only with the weapon it is for."""
+    def _op(conn):
+        problems = []
+        _sql(conn, "UPDATE characters SET skills = %s WHERE name = 'Thorin'",
+             (json.dumps({"dagger": 3}),))
+
+        def attack(call, *args, dice):
+            rolls = list(dice)
+            with mock.patch("mechanics._roll_die", lambda sides: rolls.pop(0)):
+                return call(*args)
+
+        # Knight's armor class is 11; the dagger adds 1 and the skill 3.
+        combat = game_tools.combat
+        for label, res, bonus, hit, damage in [
+            ("opening, 7+1+3", attack(game_tools.use_object, "Thorin", "Dagger", "Knight",
+                                      dice=[7]), 3, False, 0),
+            ("combat, 8+1+3", attack(combat, "Thorin", "attack", "Dagger",
+                                     dice=[8, 4]), 3, True, 4),
+            ("unskilled fists, 12-1", attack(combat, "Thorin", "attack", "fists",
+                                             dice=[12]), 0, False, 0),
+            ("unskilled Knight, 6+2 vs 8", attack(combat, "Knight", "attack", "Sword",
+                                                  dice=[6]), 0, False, 0),
+        ]:
+            got = (res.get("rolls", {}).get("skill_bonus"), res.get("hit"), res.get("damage"))
+            if got != (bonus, hit, damage):
+                problems.append(f"{label}: (skill, hit, damage) {got}, "
+                                f"expected {(bonus, hit, damage)}: {res}")
+        return problems
+
+    return _run_rolled_back(_op, "dagger skill 3 turns a miss into a hit; fists get no bonus")
+
+
+@mock.patch("mechanics._roll_die", lambda sides: sides)  # every attack hits
+def check_xp():
+    """update_xp adds to the total; defeating an NPC earns its xp value once."""
+    def _op(conn):
+        problems = []
+        xp = lambda name: _character(name, conn)["xp"]
+
+        def expect(label, total, res):
+            if xp("Thorin") != total:
+                problems.append(f"{label}: Thorin has {xp('Thorin')} XP, expected {total}: {res}")
+
+        res = game_tools.update_xp("Thorin", 25)
+        expect("update_xp +25", 25, res)
+        res = game_tools.update_xp("Thorin", 5)
+        expect("update_xp +5", 30, res)
+        for bad in (0, "5", 1.5, True):
+            if game_tools.update_xp("Thorin", bad).get("success"):
+                problems.append(f"update_xp accepted {bad!r}")
+
+        # In combat(): only the blow that defeats the Knight earns his 100.
+        _sql(conn, "UPDATE characters SET hp_current = 8 WHERE name = 'Knight'")
+        res = game_tools.use_object("Thorin", "Dagger", "Knight")
+        expect("a wound", 30, res)
+        res = game_tools.combat("Thorin", "attack", "Dagger")
+        expect("defeating the Knight", 130, res)
+        if res.get("xp_gained") != 100 or res.get("in_combat"):
+            problems.append(f"the defeat did not report 100 XP: {res}")
+        res = game_tools.use_object("Thorin", "Dagger", "Knight")
+        expect("hitting him again", 130, res)
+
+        # With a single opening blow, too.
+        _sql(conn, "UPDATE characters SET hp_current = 1 WHERE name = 'Barmaid'")
+        res = game_tools.use_object("Thorin", "Dagger", "Barmaid")
+        expect("defeating the Barmaid", 140, res)
+
+        # An NPC's xp is its worth: it does not grow by defeating someone.
+        _sql(conn, "UPDATE characters SET hp_current = 1, status = 'active' "
+                   "WHERE name IN ('Thorin', 'Knight')")
+        game_tools.use_object("Knight", "Sword", "Thorin")
+        if xp("Knight") != 100:
+            problems.append(f"the Knight's xp became {xp('Knight')}")
+        return problems
+
+    return _run_rolled_back(_op, "XP accumulates; each defeat pays the NPC's value once")
 
 
 def check_looting():
@@ -1344,6 +1804,15 @@ def main():
     check("defeat ends combat", check_defeat_ends_combat)
     check("combat damage to HP", check_combat_damage)
     check("unarmed combat", check_unarmed_combat)
+    check("transaction rollback on any error", check_transaction_rollback)
+    check("character movement", check_movement)
+    check("movement restrictions", check_movement_restrictions)
+    check("buying in the store", check_store_purchase)
+    check("selling surplus to the shopkeeper", check_store_selling)
+    check("renting a room and storing items", check_rented_room)
+    check("weapon training", check_training)
+    check("skilled attack", check_skilled_attack)
+    check("gaining xp", check_xp)
     check("live/test structure parity", check_structure_parity)
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)

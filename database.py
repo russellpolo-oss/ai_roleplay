@@ -125,6 +125,9 @@ def _get_shared_connection():
         except MySQLError:
             pass
         _shared_conn = get_connection()
+        # Each read must see the latest committed state. Without autocommit
+        # the first SELECT would pin a REPEATABLE READ snapshot for good.
+        _shared_conn.autocommit = True
     return _shared_conn
 
 
@@ -188,7 +191,16 @@ def _invalidate_txn_connection():
 
 
 def fetch_all(query: str, params: tuple | list = ()) -> list:
-    """Run a read-only query using the shared connection."""
+    """Run a read-only query. Inside transaction() it uses the transaction's
+    connection, so it sees that transaction's own writes; otherwise it uses
+    the shared read connection."""
+    if _txn_depth > 0:
+        # Errors propagate as is: transaction() rolls back and wraps them.
+        cursor = _get_txn_connection().cursor()
+        try:
+            return execute_and_fetch_all(cursor, query, params)
+        finally:
+            cursor.close()
     conn = _get_shared_connection()
     try:
         cursor = conn.cursor()
@@ -253,7 +265,7 @@ def transaction(operations):
         if _txn_depth == 1:
             conn.commit()
         return result
-    except MySQLError as exc:
+    except BaseException as exc:
         if _txn_depth <= 1:
             conn = _get_txn_connection()
             if conn.is_connected():
@@ -262,6 +274,8 @@ def transaction(operations):
                 except MySQLError:
                     pass
                 _invalidate_txn_connection()
+        if not isinstance(exc, MySQLError):
+            raise
         # Log the real underlying error (sanitized: no credentials). The
         # LLM-facing message stays generic; the detail goes here.
         try:

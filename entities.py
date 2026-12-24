@@ -88,7 +88,8 @@ def resolve_character(name, conn=None):
         return check
     query = (
         "SELECT character_id, name, character_type, description, personality, "
-        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity "
+        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity, "
+        "level, xp, skills "
         "FROM characters WHERE name = %s"
     )
     rows = database.fetch_all(query, (name.strip(),)) if conn is None else _fetch(conn, query, (name.strip(),))
@@ -123,13 +124,17 @@ def _char_row(row):
         "status": row[9],
         "mood": row[10],
         "mood_intensity": row[11],
+        "level": row[12],
+        "xp": row[13],
+        "skills": _parse_json(row[14]),
     }
 
 
 def _fuzzy_resolve_character(name):
     rows = database.fetch_all(
         "SELECT character_id, name, character_type, description, personality, "
-        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity "
+        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity, "
+        "level, xp, skills "
         "FROM characters"
     )
     candidates = sorted(
@@ -179,6 +184,61 @@ def resolve_location(name=None, conn=None):
     if len(rows) > 1:
         return {"success": False, "error": f"Multiple locations named '{name}'."}
     return {"success": False, "error": f"No location matching '{name}' was found."}
+
+
+def same_place(a, b):
+    """Compare location names, ignoring case, punctuation and a leading "the"."""
+    def key(name):
+        return re.sub(r"^the ", "", _normalize(name))
+    return key(a) == key(b)
+
+
+def find_location(name, conn=None):
+    """The location called `name` (see same_place), or None."""
+    query = "SELECT location_id, name, description, terrain, inventory_id FROM locations"
+    rows = database.fetch_all(query) if conn is None else _fetch(conn, query, ())
+    return next((_loc_row(r) for r in rows if same_place(r[1], name)), None)
+
+
+def location_by_id(location_id, conn=None):
+    query = ("SELECT location_id, name, description, terrain, inventory_id "
+             "FROM locations WHERE location_id = %s")
+    params = (location_id,)
+    rows = database.fetch_all(query, params) if conn is None else _fetch(conn, query, params)
+    return _loc_row(rows[0]) if rows else None
+
+
+def exits_from(location_id, conn=None):
+    """The exits of a location. "key" names the object needed to enter the
+    destination, or is None."""
+    query = (
+        "SELECT le.direction, l.name, le.description, l.location_id "
+        "FROM location_exits le "
+        "JOIN locations l ON le.destination_location_id = l.location_id "
+        "WHERE le.source_location_id = %s ORDER BY le.exit_id"
+    )
+    params = (location_id,)
+    rows = database.fetch_all(query, params) if conn is None else _fetch(conn, query, params)
+    # A location is locked if some key's "unlocks" property names it.
+    key_query = "SELECT name, properties FROM objects WHERE category = 'key'"
+    keys = database.fetch_all(key_query) if conn is None else _fetch(conn, key_query, ())
+    return [
+        {
+            "direction": r[0], "destination": r[1], "description": r[2], "location_id": r[3],
+            "key": next((name for name, props in keys
+                         if same_place(_parse_json(props).get("unlocks") or "", r[1])), None),
+        }
+        for r in rows
+    ]
+
+
+def holds_key(inventory_id, location_name, conn=None):
+    """True if the inventory contains a key that unlocks the location."""
+    return any(
+        (o["category"] or "").lower() == "key"
+        and same_place(o["properties"].get("unlocks") or "", location_name)
+        for o in objects_in_inventory(inventory_id, conn=conn)
+    )
 
 
 def _loc_row(row):
@@ -432,7 +492,8 @@ def ambiguous_object_error(holder_name, object_name, objects):
 def characters_in_location(location_id, conn=None):
     query = (
         "SELECT character_id, name, character_type, description, personality, "
-        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity "
+        "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity, "
+        "level, xp, skills "
         "FROM characters WHERE location_id = %s ORDER BY character_type, name"
     )
     rows = database.fetch_all(query, (location_id,)) if conn is None else _fetch(conn, query, (location_id,))
@@ -461,6 +522,32 @@ def merchant_price(character_id, object_id, conn=None):
         rows = _fetch(conn, query, params)
         row = rows[0] if rows else None
     return row[0] if row else None
+
+
+def merchant_prices(character_id, conn=None):
+    """Everything a character sells, as {object_id: price}. Empty if the
+    character is not a merchant."""
+    query = "SELECT object_id, price FROM merchant_prices WHERE character_id = %s"
+    params = (character_id,)
+    rows = database.fetch_all(query, params) if conn is None else _fetch(conn, query, params)
+    return dict(rows)
+
+
+def buying_percent(inventory_id, conn=None):
+    """What share of an object's value its holder pays for surplus goods, set
+    by "buys_at_percent" on an item they hold (the Shop Ledger). None if they
+    do not buy."""
+    return next(
+        (o["properties"]["buys_at_percent"]
+         for o in objects_in_inventory(inventory_id, conn=conn)
+         if o["properties"].get("buys_at_percent")), None)
+
+
+def buying_offer(obj, percent):
+    """Gold a buyer pays per unit, rounded down; 0 means they do not want it."""
+    if (obj["category"] or "").lower() == CURRENCY_CATEGORY:
+        return 0
+    return int(obj["value"] or 0) * int(percent) // 100
 
 
 def is_visible(instance_visibility, include_inspect=False):
@@ -504,7 +591,8 @@ def resolve_entity_at_location(name, location_id):
     for char in characters_in_location(location_id):
         for obj in objects_in_inventory(char["inventory_id"]):
             if _object_matches(name, obj) and obj["visibility"] in ("obvious", "inspect"):
-                candidates.append({"kind": "object", "entity": obj, "carrier": char["name"]})
+                candidates.append({"kind": "object", "entity": obj, "carrier": char["name"],
+                                   "carrier_id": char["character_id"]})
 
     if not candidates:
         return {"success": False, "error": f"No entity matching '{name}' was found here."}

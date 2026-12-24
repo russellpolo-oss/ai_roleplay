@@ -1,9 +1,11 @@
-"""The six LLM-facing game tools.
+"""The nine LLM-facing game tools.
 
 These are the only functions the LLM may call (via tool_definitions.py).
 Each returns a structured dict: {'success': bool, ...data or 'error': str}.
 Raw SQL errors never escape; everything is translated to friendly messages.
 """
+
+import json
 
 import database
 import entities
@@ -46,23 +48,33 @@ def get_location():
             "hp_current": char["hp_current"],
             "hp_max": char["hp_max"],
             "status": char["status"],
-            "carried_objects": [
-                {
-                    "name": obj["label"],
-                    "category": obj["category"],
-                    "quantity": obj["quantity"],
-                }
-                for obj in carried
-            ],
+            "level": char["level"],
+            "xp": char["xp"],
+            "skills": char["skills"],
+            "carried_objects": _carried_views(char, carried),
             "recent_notes": entities.character_notes(char["character_id"], limit=5),
         })
+        if char["name"] == entities.ACTIVE_PLAYER:
+            player, player_objects = char, carried
 
-    exits = entities.database.fetch_all(
-        "SELECT le.direction, l.name FROM location_exits le "
-        "JOIN locations l ON le.destination_location_id = l.location_id "
-        "WHERE le.source_location_id = %s",
-        (location["location_id"],),
-    )
+    # Merchants who buy surplus goods: what they would pay the player.
+    for char, view in zip(characters, character_views):
+        percent = entities.buying_percent(char["inventory_id"])
+        if percent:
+            offers = [
+                {"name": obj["label"], "price": entities.buying_offer(obj, percent)}
+                for obj in player_objects
+            ]
+            view["will_buy_from_player"] = [o for o in offers if o["price"] > 0]
+
+    exits = []
+    for way in entities.exits_from(location["location_id"]):
+        view = {"direction": way["direction"], "destination": way["destination"],
+                "description": way["description"]}
+        if way["key"]:
+            view["requires"] = way["key"]
+            view["locked"] = not entities.holds_key(player["inventory_id"], way["destination"])
+        exits.append(view)
 
     return {
         "success": True,
@@ -81,8 +93,22 @@ def get_location():
             for obj in room_objects
         ],
         "characters": character_views,
-        "exits": [{"direction": r[0], "destination": r[1]} for r in exits],
+        "exits": exits,
     }
+
+
+def _carried_views(char, objects):
+    """How a character's possessions are shown, with prices for shop stock."""
+    prices = entities.merchant_prices(char["character_id"])
+    views = []
+    for obj in objects:
+        view = {"name": obj["label"], "category": obj["category"], "quantity": obj["quantity"]}
+        if obj["object_id"] in prices:
+            view["price"] = prices[obj["object_id"]]
+        if "generate_on_sale" in entities.parse_property_flags(obj["properties_override"]):
+            view["unlimited_stock"] = True
+        views.append(view)
+    return views
 
 
 def inspect_entity(entity):
@@ -121,16 +147,11 @@ def inspect_entity(entity):
                 "hp_current": char["hp_current"],
                 "hp_max": char["hp_max"],
                 "status": char["status"],
-                "visible_equipment": [
-                    {
-                        "name": obj["label"],
-                        "category": obj["category"],
-                        "quantity": obj["quantity"],
-                        "visibility": obj["visibility"],
-                    }
-                    for obj in carried
-                    if obj["visibility"] in ("obvious", "inspect")
-                ],
+                "level": char["level"],
+                "xp": char["xp"],
+                "skills": char["skills"],
+                "visible_equipment": _carried_views(char, [
+                    obj for obj in carried if obj["visibility"] in ("obvious", "inspect")]),
                 "recent_notes": entities.character_notes(char["character_id"], limit=5),
             })
         else:
@@ -147,6 +168,10 @@ def inspect_entity(entity):
                 "properties": obj["properties"],
                 "notes": obj["notes"],
             })
+            price = "carrier_id" in candidate and entities.merchant_price(
+                candidate["carrier_id"], obj["object_id"])
+            if price:
+                results[-1]["price"] = price
 
     if len(results) == 1:
         return {"success": True, "entity": results[0]}
@@ -237,6 +262,10 @@ def use_object(character, object, target):
 def transfer_item(object, source, destination, price=None, quantity=1):
     """Tool 5: Move a physical object between inventories.
 
+    `source` and `destination` are characters, or one of them the location
+    they are in (dropping an item / picking it up). Both must be in the same
+    place. A merchant who buys surplus goods pays a discounted price.
+
     Moves `quantity` units (default ONE, however many the source holds).
     Supports free transfers, gifts, looting, and paid sales. `price` is PER
     UNIT, so a sale costs price * quantity. "non-transferable" items cannot be
@@ -266,36 +295,25 @@ def transfer_item(object, source, destination, price=None, quantity=1):
 
 
 def _transfer_in_txn(conn, object_name, source_name, destination_name, price, quantity):
-    src_resolved = entities.resolve_character(source_name)
-    if not src_resolved["success"]:
-        return src_resolved
-    source = src_resolved["character"]
+    parties = _resolve_parties(conn, source_name, destination_name)
+    if not parties["success"]:
+        return parties
+    source, destination = parties["source"], parties["destination"]
+    from_location, is_location = parties["from_location"], parties["to_location"]
+    if price is not None and (from_location or is_location):
+        return {"success": False, "error": "A location cannot buy or sell: omit the price."}
 
     # The specific item(s) meant, e.g. "Potion #8"; `held` may be several
     # interchangeable copies.
     held = entities.match_objects(
-        entities.objects_in_inventory(source["inventory_id"], conn=conn), object_name)
+        [o for o in entities.objects_in_inventory(source["inventory_id"], conn=conn)
+         if not (from_location and o["visibility"] == "hidden")], object_name)
     if not held:
         obj_resolved = entities.resolve_object_definition(object_name)
         if not obj_resolved["success"]:
             return obj_resolved
         return {"success": False, "error": f"{source['name']} does not have '{object_name}'."}
     obj = held[0]
-
-    # Destination can be either a character or a location (room).
-    dst_char = entities.resolve_character(destination_name)
-    if dst_char["success"]:
-        destination = dst_char["character"]
-        is_location = False
-    else:
-        loc_resolved = entities.resolve_location(destination_name, conn=conn)
-        if not loc_resolved["success"]:
-            return dst_char
-        destination = loc_resolved["location"]
-        is_location = True
-
-    if not is_location and source["character_id"] == destination["character_id"]:
-        return {"success": False, "error": "Source and destination are the same character."}
 
     buyer_currency_id = entities.resolve_currency_instance_id(None)
 
@@ -332,6 +350,8 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
                 error = f"{source['name']}'s {obj['name']} cannot be taken or given away."
                 if any("generate_on_sale" in flags for _, _, flags in stacks):
                     error += " It can only be purchased: call again with its price."
+                elif obj["properties"].get("trains_skills"):
+                    error += " Call update_skills to train: it also pays the trainer."
                 return {"success": False, "error": error}
             if quantity > available:
                 return {
@@ -343,9 +363,12 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
         # One piece of armor at a time: the destination must drop whatever
         # armor it holds before taking new armor. Applies to ALL transfers of
         # an armor piece (gift, loot, or purchase), not just free hand-offs.
+        # Rooms and merchants who buy goods can hold any number.
         category = (obj.get("category") or "").lower()
-        if category == "armor":
-            if quantity > 1 and not is_location:
+        buying_percent = None if is_location else entities.buying_percent(
+            destination["inventory_id"], conn=conn)
+        if category == "armor" and not is_location and not buying_percent:
+            if quantity > 1:
                 return {
                     "success": False,
                     "error": f"{destination['name']} can carry only one piece of armor at a time.",
@@ -359,11 +382,21 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
                     ),
                 }
 
-        # A price makes it a sale: it must match the seller's merchant price
-        # and the buyer must be able to pay for every unit.
+        # A price makes it a sale: it must match the seller's merchant price,
+        # or the offer of a merchant who buys surplus goods, and the buyer must
+        # be able to pay for every unit.
         payment = 0
         if price is not None:
             expected = entities.merchant_price(source["character_id"], obj["object_id"], conn=conn)
+            quote = f"{source['name']} sells '{object_name}' for"
+            if expected is None and buying_percent:
+                expected = entities.buying_offer(obj, buying_percent)
+                quote = f"{destination['name']} pays"
+                if expected < 1:
+                    return {
+                        "success": False,
+                        "error": f"{destination['name']} is not interested in buying '{object_name}'.",
+                    }
             if expected is None:
                 return {
                     "success": False,
@@ -373,8 +406,7 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
                 return {
                     "success": False,
                     "error": (
-                        f"Price mismatch: {source['name']} sells '{object_name}' for "
-                        f"{expected} GP each, not {price} GP."
+                        f"Price mismatch: {quote} {expected} GP each, not {price} GP."
                     ),
                 }
             payment = price * quantity
@@ -423,6 +455,53 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
             f"Transferred {quantity} x {obj['name']} from {source['name']} to {destination['name']}."
         )
     return result
+
+
+# Ways to say "the room we are in" as a transfer source or destination.
+HERE = ("here", "room", "the room", "floor", "the floor", "ground", "the ground")
+
+
+def _resolve_parties(conn, source_name, destination_name):
+    """Resolve both ends of a transfer: two characters in the same place, or
+    a character and the location that character is in."""
+    def resolve(name):
+        """(character, location, error); all None means "here"."""
+        if name.strip().lower() in HERE:
+            return None, None, None
+        location = entities.find_location(name, conn=conn)
+        if location:
+            return None, location, None
+        resolved = entities.resolve_character(name, conn=conn)
+        if not resolved["success"]:
+            return None, None, resolved
+        return resolved["character"], None, None
+
+    src_char, src_loc, error = resolve(source_name)
+    if error:
+        return error
+    dst_char, dst_loc, error = resolve(destination_name)
+    if error:
+        return error
+    if not src_char and not dst_char:
+        return {"success": False, "error": "A character must give or take the item."}
+
+    if src_char and dst_char:
+        if src_char["character_id"] == dst_char["character_id"]:
+            return {"success": False, "error": "Source and destination are the same character."}
+        if src_char["location_id"] != dst_char["location_id"]:
+            return {"success": False,
+                    "error": f"{src_char['name']} and {dst_char['name']} are not in the same place."}
+    else:
+        character, named = src_char or dst_char, src_loc or dst_loc
+        if named and named["location_id"] != character["location_id"]:
+            return {"success": False, "error": f"{character['name']} is not in {named['name']}."}
+        location = named or entities.location_by_id(character["location_id"], conn=conn)
+        src_loc, dst_loc = (None, location) if src_char else (location, None)
+    return {
+        "success": True,
+        "source": src_char or src_loc, "from_location": not src_char,
+        "destination": dst_char or dst_loc, "to_location": not dst_char,
+    }
 
 
 def _held_stacks(cursor, inventory_id, object_id):
@@ -581,6 +660,229 @@ def sell_beer_to(buyer_name):
         return {"success": False, "error": "The Barmaid cannot buy her own beer."}
 
     return transfer_item("Glass of Beer", "Barmaid", buyer_name, price=1)
+
+
+# ---------------------------------------------------------------------------
+# Tool 7: movement
+# ---------------------------------------------------------------------------
+
+def move_character(character, destination):
+    """Tool 7: Move a character through one exit of their current location.
+
+    `destination` is the name of the adjoining location or the direction of
+    the exit. Refused if there is no such exit, the way is locked and the
+    character has no key, or the character is defeated, in a fight, or a
+    merchant (who stays at their post). When the active player moves, the
+    result includes the new scene, as get_location returns it.
+    """
+    for check in (
+        entities.validate_identifier(character, "character"),
+        entities.validate_identifier(destination, "destination"),
+    ):
+        if not check["success"]:
+            return check
+    try:
+        result = entities.database.transaction(
+            lambda conn: _move_in_txn(conn, character, destination))
+    except entities.database.DatabaseError as exc:
+        return {"success": False, "error": str(exc)}
+    if result["success"] and result["character"] == entities.ACTIVE_PLAYER:
+        result["scene"] = get_location()
+    return result
+
+
+def _move_in_txn(conn, character_name, destination):
+    resolved = entities.resolve_character(character_name, conn=conn)
+    if not resolved["success"]:
+        return resolved
+    char = resolved["character"]
+    name = char["name"]
+
+    if char["hp_current"] <= 0:
+        return {"success": False, "error": f"{name} is defeated and cannot move."}
+    if entities.merchant_prices(char["character_id"], conn=conn):
+        return {"success": False, "error": f"{name} is minding the business and will not leave."}
+    fight = mechanics._active_fight(conn)
+    if fight and char["character_id"] in (fight["attacker_id"], fight["defender_id"]):
+        return {
+            "success": False,
+            "error": (f"{name} is in combat and cannot leave. End the fight first, "
+                      "e.g. combat(action='flee')."),
+        }
+
+    exits = entities.exits_from(char["location_id"], conn=conn)
+    way = next((e for e in exits if entities.same_place(e["destination"], destination)
+                or entities.same_place(e["direction"], destination)), None)
+    if way is None:
+        options = ", ".join(f"{e['destination']} ({e['direction']})" for e in exits)
+        return {
+            "success": False,
+            "error": f"There is no way from here to '{destination}'. Exits: {options or 'none'}.",
+        }
+    if way["key"] and not entities.holds_key(
+            char["inventory_id"], way["destination"], conn=conn):
+        return {
+            "success": False,
+            "error": f"{way['destination']} is locked. {name} needs a {way['key']} to enter.",
+        }
+
+    origin = entities.location_by_id(char["location_id"], conn=conn)
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "UPDATE characters SET location_id = %s WHERE character_id = %s",
+            (way["location_id"], char["character_id"]))
+    finally:
+        cursor.close()
+    return {
+        "success": True,
+        "character": name,
+        "from": origin["name"],
+        "to": way["destination"],
+        "message": f"{name} goes from {origin['name']} to {way['destination']}.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tools 8 and 9: skills and experience
+# ---------------------------------------------------------------------------
+
+MAX_SKILL = 10
+
+
+def _valid_change(change):
+    if not isinstance(change, int) or isinstance(change, bool) or change == 0:
+        return {"success": False, "error": "change must be a non-zero integer, e.g. 1 or -1."}
+    return {"success": True}
+
+
+def update_skills(character, object, change):
+    """Tool 8: Change a character's skill with a weapon by `change`.
+
+    Skills are stored per weapon type, e.g. {"dagger": 1}, from 0 to 10, and
+    add to the hit roll. RAISING a skill is training: a trainer (the Coach)
+    must be present, the character must have the weapon, and the trainer's fee
+    per point is paid in the same transaction. Lowering a skill is free.
+    """
+    for check in (
+        entities.validate_identifier(character, "character"),
+        entities.validate_identifier(object, "object"),
+        _valid_change(change),
+    ):
+        if not check["success"]:
+            return check
+    try:
+        return entities.database.transaction(
+            lambda conn: _update_skills_in_txn(conn, character, object, change))
+    except entities.database.DatabaseError as exc:
+        return {"success": False, "error": str(exc)}
+
+
+def _update_skills_in_txn(conn, character_name, object_name, change):
+    resolved = entities.resolve_character(character_name, conn=conn)
+    if not resolved["success"]:
+        return resolved
+    char = resolved["character"]
+    name = char["name"]
+
+    weapon = mechanics.resolve_weapon(conn, char, object_name, must_hold=change > 0)
+    if not weapon["success"]:
+        return weapon
+    weapon_name = weapon["object"]["name"]
+    skill = weapon_name.lower()
+
+    current = int(char["skills"].get(skill, 0))
+    new_value = max(0, current + change)
+    if new_value > MAX_SKILL:
+        return {
+            "success": False,
+            "error": (f"{name}'s {weapon_name} skill is {current}; the maximum is "
+                      f"{MAX_SKILL}, so it cannot rise by {change}."),
+        }
+
+    fee, trainer = 0, None
+    if change > 0:
+        if char["hp_current"] <= 0:
+            return {"success": False, "error": f"{name} is defeated and cannot train."}
+        if mechanics._active_fight(conn):
+            return {"success": False, "error": "Nobody can train during a fight."}
+        trainer, price = _find_trainer(conn, char)
+        if trainer is None:
+            return {"success": False,
+                    "error": f"There is nobody here who can train {name}."}
+        fee = price * change
+        gold_id = entities.resolve_currency_instance_id(None, conn=conn)
+        gold = entities.get_quantity(char["inventory_id"], gold_id, conn=conn)
+        if gold < fee:
+            return {
+                "success": False,
+                "error": (f"{name} cannot afford the training: {trainer['name']} asks "
+                          f"{fee} GP and {name} has {gold} GP."),
+            }
+
+    skills = {**char["skills"], skill: new_value}
+    if new_value == 0:
+        del skills[skill]
+    cursor = conn.cursor()
+    try:
+        cursor.execute("UPDATE characters SET skills = %s WHERE character_id = %s",
+                       (json.dumps(skills), char["character_id"]))
+        if fee:
+            _move_currency(conn, cursor, char["inventory_id"],
+                           trainer["inventory_id"], gold_id, fee)
+    finally:
+        cursor.close()
+
+    message = f"{name}'s {weapon_name} skill goes from {current} to {new_value}."
+    if trainer:
+        message = f"{trainer['name']} trains {name} for {fee} GP. " + message
+    return {
+        "success": True, "character": name, "skill": skill, "value": new_value,
+        "skills": skills, "payment_gp": fee, "message": message,
+    }
+
+
+def _find_trainer(conn, student):
+    """(trainer, fee per point) for a trainer in the student's location who is
+    able to teach, or (None, None)."""
+    for other in entities.characters_in_location(student["location_id"], conn=conn):
+        if other["character_id"] == student["character_id"] or other["hp_current"] <= 0:
+            continue
+        for obj in entities.objects_in_inventory(other["inventory_id"], conn=conn):
+            if obj["properties"].get("trains_skills"):
+                price = entities.merchant_price(
+                    other["character_id"], obj["object_id"], conn=conn)
+                if price is not None:
+                    return other, price
+    return None, None
+
+
+def update_xp(character, change):
+    """Tool 9: Add `change` to a character's experience points (never below 0).
+
+    XP for defeating an NPC is awarded automatically by the combat rules; use
+    this only for other achievements.
+    """
+    for check in (entities.validate_identifier(character, "character"), _valid_change(change)):
+        if not check["success"]:
+            return check
+
+    def _update(conn):
+        resolved = entities.resolve_character(character, conn=conn)
+        if not resolved["success"]:
+            return resolved
+        char = resolved["character"]
+        total = mechanics._add_xp(conn, char["character_id"], change)
+        return {
+            "success": True, "character": char["name"], "xp": total,
+            "change": total - char["xp"],
+            "message": f"{char['name']} goes from {char['xp']} to {total} XP.",
+        }
+
+    try:
+        return entities.database.transaction(_update)
+    except entities.database.DatabaseError as exc:
+        return {"success": False, "error": str(exc)}
 
 
 # ---------------------------------------------------------------------------

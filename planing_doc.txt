@@ -17,7 +17,7 @@ Development roadmap
     ✅- interact() — talk to and interact with the NPC.
     ✅- use_object() — use an object on a target, including attacking the NPC.
     ✅- transfer_item() — move objects between inventories, including taking loot from the NPC.
-
+    ✅- comat-mode narrows action to the battle, controls who has a turn
 
    What we're proving: The LLM can observe a world, understand its contents, interact with an NPC, fight, and manipulate objects while Python and MariaDB maintain the actual game state.
 2. Phase 2 — Movement and exploration
