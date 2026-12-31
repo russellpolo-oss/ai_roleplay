@@ -27,6 +27,14 @@ BASE_ARMOR_CLASS = 5
 DEFAULT_DAMAGE_DIE = 6
 MIN_HIT_DAMAGE = 1  # a landed hit always hurts, even with a negative modifier
 
+# Theft rules. d20 + the thief's "theft" skill + dexterity bonus must be GREATER
+# than THEFT_DIFFICULTY to succeed. The victim notices a total of
+# THEFT_NOTICED or less, and always a natural 1; anything between fails unseen.
+THEFT_SKILL = "theft"
+THEFT_DIFFICULTY = 14
+THEFT_NOTICED = 7
+HIGH_DEXTERITY = 15  # every point above this adds 1 to the roll
+
 # Combat state is tracked as a pseudo-object in the active location's
 # inventory. One fight per location is enough for Phase 1.
 COMBAT_TRACKER_NAME = "__combat__"
@@ -146,6 +154,27 @@ def _roll_attack(conn, weapon_props: dict, target: dict, skill: int = 0) -> tupl
     damage_roll = _roll_die(die)
     rolls.update(damage_die=f"d{die}", damage_roll=damage_roll, damage_modifier=modifier)
     return True, max(MIN_HIT_DAMAGE, damage_roll + modifier), rolls
+
+
+def attempt_theft(conn, thief: dict, victim: dict, item: str) -> dict:
+    """Roll for stealing `item`. Returns {"outcome", "rolls"}, where outcome is
+    "stolen", "failed" (nobody noticed) or "discovered". Discovery opens
+    combat, and the victim has the first move. Moving the item is left to the
+    caller."""
+    roll = _roll_die(HIT_DIE)
+    skill = int(thief["skills"].get(THEFT_SKILL, 0))
+    dexterity_bonus = max(0, thief["dexterity"] - HIGH_DEXTERITY)
+    total = roll + skill + dexterity_bonus
+    rolls = {"roll": roll, "skill_bonus": skill, "dexterity_bonus": dexterity_bonus,
+             "total": total, "must_exceed": THEFT_DIFFICULTY}
+    if roll == 1 or total <= THEFT_NOTICED:
+        _set_combat_active(conn, thief, victim, "theft")
+        for char in (thief, victim):
+            _note(conn, char["character_id"],
+                  f"{victim['name']} caught {thief['name']} trying to steal {item}. "
+                  "Combat began.")
+        return {"outcome": "discovered", "rolls": rolls}
+    return {"outcome": "stolen" if total > THEFT_DIFFICULTY else "failed", "rolls": rolls}
 
 
 def use_object_on_target(character_name: str, object_name: str, target_name: str):
@@ -371,18 +400,32 @@ def _combat_status_dict(attacker, target, ended):
     }
 
 
-def _use_consumable(conn, character, obj, target_name):
-    if target_name.strip().lower() not in ("self", character["name"].lower()):
-        return {
-            "success": False,
-            "error": f"'{obj['name']}' can only be used on self right now.",
-        }
+def _use_consumable(conn, user, obj, target_name):
+    """`user` uses up a consumable on themselves or, if it has the property
+    "use_on_others", on another living character in the same place."""
+    character = user  # whoever feels the effect
+    if target_name.strip().lower() not in ("self", user["name"].lower()):
+        resolved = entities.resolve_character(target_name, conn=conn)
+        if not resolved.get("success"):
+            return resolved
+        character = resolved["character"]
+    on_other = character["character_id"] != user["character_id"]
+    if on_other:
+        if not obj["properties"].get("use_on_others"):
+            return {"success": False,
+                    "error": f"'{obj['name']}' can only be used on self right now."}
+        if character["location_id"] != user["location_id"]:
+            return {"success": False, "error": f"{character['name']} is not here."}
+        if character["hp_current"] <= 0:
+            return {"success": False,
+                    "error": f"{character['name']} is defeated and beyond the help of "
+                             f"{obj['name']}."}
 
     # Non-transferable copies (the Barmaid's bar stock) are never used up.
     if _non_transferable(obj):
         return {
             "success": False,
-            "error": f"{character['name']}'s {obj['name']} is non-transferable and cannot be consumed.",
+            "error": f"{user['name']}'s {obj['name']} is non-transferable and cannot be consumed.",
         }
     props = obj["properties"]
 
@@ -400,7 +443,7 @@ def _use_consumable(conn, character, obj, target_name):
         becomes = str(props.get("becomes") or "").strip()
         if becomes:
             return _transform_consumed(
-                conn, cursor, character, obj, becomes, obj["instance_id"])
+                conn, cursor, user, obj, becomes, obj["instance_id"])
 
         # Otherwise its "health" property heals (up to maximum HP) or, when
         # negative, harms. Without that property HP does not change.
@@ -414,13 +457,15 @@ def _use_consumable(conn, character, obj, target_name):
              character["character_id"]),
         )
         # Nothing is left behind: one unit simply disappears.
-        _consume_quantity(conn, character["inventory_id"], obj["instance_id"])
+        _consume_quantity(conn, user["inventory_id"], obj["instance_id"])
         cursor.execute(
             "INSERT INTO character_notes (character_id, source, note) VALUES (%s, %s, %s)",
             (
                 character["character_id"],
                 "consumed",
-                f"Consumed {obj['name']}. HP {character['hp_current']} -> {new_hp}.",
+                (f"{user['name']} used {obj['name']} on me." if on_other
+                 else f"Consumed {obj['name']}.")
+                + f" HP {character['hp_current']} -> {new_hp}.",
             ),
         )
     finally:
@@ -430,14 +475,16 @@ def _use_consumable(conn, character, obj, target_name):
         "success": True,
         "effect": "consume",
         "object": obj["name"],
+        "target": character["name"],
         "healed": max(0, change),
         "damage": max(0, -change),
         "hp_current": new_hp,
         "hp_max": character["hp_max"],
-        "message": (f"{character['name']} consumes {obj['name']}"
-                    + (f" and recovers {change} HP." if change > 0
-                       else f" and loses {-change} HP." if change < 0
-                       else ". It has no effect on HP.")
+        "message": ((f"{user['name']} uses {obj['name']} on {character['name']}, who"
+                     if on_other else f"{user['name']} consumes {obj['name']} and")
+                    + (f" recovers {change} HP." if change > 0
+                       else f" loses {-change} HP." if change < 0
+                       else " feels no change in HP.")
                     + (f" {character['name']} is defeated." if change < 0 and new_hp == 0
                        else "")),
     }

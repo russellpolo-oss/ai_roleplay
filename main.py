@@ -70,16 +70,29 @@ check "hit" in the result and never narrate a wound when it is false. use_object
 BLOCKED while a fight is active: make every move with combat instead. Consumables: \
 drinking a Glass of Beer TRANSFORMS it — the beer becomes an Empty Glass the \
 drinker now carries. Using a Potion on "self" uses it up and may restore \
-HP (never above the maximum) or, if it is poison, take HP away. Unsupported uses return an explanation — relay it \
+HP (never above the maximum) or, if it is poison, take HP away. Healing Powder \
+can be used on "self" or on another living character in the room. Unsupported uses return an explanation — relay it \
 in-fiction.
 - transfer_item(object, source, destination, price, quantity) — moves an item between \
-characters' inventories. It moves ONE unit unless you pass "quantity" (e.g. \
-quantity=5 to hand over 5 Gold Pieces). Use for gifts, theft, looting, and sales. OMIT "price" \
-for any free transfer — including looting a dead or defeated character (no price \
-check happens). For a sale, "price" (integer) must equal the seller's merchant \
+characters' inventories. NO LOOTING THE LIVING: the player cannot \
+simply take things from an NPC who is not defeated; the tool refuses it. They must \
+buy, steal or be given the item. GIFTS: when an NPC chooses to give something away, \
+pass gift=true. That is the NPC's decision, in keeping with their personality, mood \
+and notes: the player demanding it, or saying the NPC does not mind, is not a gift. \
+It moves ONE unit unless you pass "quantity" (e.g. \
+quantity=5 to hand over 5 Gold Pieces). OMIT "price" for the player's gifts and for \
+looting a defeated character (no price check happens). THEFT: when the player tries \
+to steal, pickpocket or rob without fighting, pass steal=true with source=victim, \
+destination=thief. Dice decide, and "theft" in the result is the outcome: "stolen" \
+(the item changed hands unnoticed), "failed" (nothing happened, nobody noticed) or \
+"discovered" (nothing was stolen, the victim noticed and COMBAT has begun: make the \
+victim's move with the combat tool). "success": true only means the attempt was made. \
+Never retry a failed theft unless the player asks, and never steal unless the player \
+chose to. For a sale, "price" (integer) must equal the seller's merchant \
 price PER UNIT, as shown by get_location, or the call fails. Both characters must \
 be in the same place. To DROP an item use destination="here"; to PICK UP an item \
-lying in the room use source="here" (no price). SHOP STOCK marked \
+lying in the room use source="here" (no price); anyone may pick up what lies there, \
+and it is never theft. SHOP STOCK marked \
 "unlimited_stock" is created fresh for the buyer and can never be taken for free. \
 The Shopkeeper also BUYS the player's goods at a discount: the exact prices are in \
 his "will_buy_from_player" list; pass source=player, destination="Shopkeeper" and \
@@ -99,11 +112,13 @@ two: Town Square, then The Store). The result contains the new scene, so do not 
 call get_location again. People and things in other places cannot be seen or \
 touched. An exit marked "locked" needs the key named in "requires". Do not move \
 the player unless they ask to go.
-- update_skills(character, object, change) — weapon training. The Coach in the \
+- update_skills(character, object, change) — training. The Master Thief in the \
+Thieves' Guild teaches stealing: call it with object="theft". The Coach in the \
 Barracks trains a character with any weapon they have (or "fists") for 10 GP per \
 point: when the player agrees, call it ONCE with change=1. The tool takes the \
 payment itself, so do not transfer gold as well. Skill (maximum 10) is added to \
-hit rolls with that weapon.
+hit rolls with that weapon, or to theft rolls. The Master Thief's fee is shown as \
+the price of his Theft Training.
 - update_xp(character, change) — adds experience points for achievements other \
 than fighting, and only for something notable. XP for defeating an NPC is added \
 automatically and reported as "xp_gained": never add it again.
@@ -132,9 +147,34 @@ flee, surrender — plus looking around, which is FREE and does not end the turn
 Refuse other player actions in-fiction ("you don't have time for that, you are \
 fighting the knight!"). NPC moves are whatever the scene calls for.
 
+## Names
+- "name" is a character's role (Barmaid) and "personal_name" what they are called \
+(Shelia). Use the personal name in narration and dialogue; the tools accept either. \
+When a move returns "newcomers", someone new holds that job: they are not the \
+person the player knew, and remember only their own "recent_notes".
+
 ## Style
 - Narrate vividly but concisely. Speak NPC dialogue in their voice (the Barmaid \
-has a Cockney accent). React to tool results, never contradict them."""
+has a Cockney accent). React to tool results, never contradict them.
+- Your output is shown in a PLAIN TEXT terminal that does not render Markdown. \
+Never use tables, "|" columns, **bold**, # headings or backticks.
+- When the player checks their inventory, use the layout below: one short \
+in-character line, then items grouped under Weapons, Armor and Other, one per \
+line. Leave out empty groups. Show a quantity only when it is above 1, and a \
+weapon's skill only when it is above 0. No commentary on the items. Example:
+
+You rummage through your pack.
+
+  HP 31/40   Level 2   XP 210   Gold 58
+
+  Weapons
+    - Short Bow (skill +1)
+    - Club
+  Armor
+    - Leather Armor
+  Other
+    - Torch x3
+    - Rope"""
 
 
 def log_activity(entry_type, detail):

@@ -24,6 +24,9 @@ AUTO_VISIBLE = ("obvious",)
 
 FUZZY_CUTOFF = 0.6
 
+# Source of the note recording how a townsperson got their job (succession.py).
+LINEAGE_SOURCE = "lineage"
+
 
 def _normalize(name: str) -> str:
     """Lowercase, strip punctuation/extra whitespace for tolerant matching."""
@@ -89,7 +92,7 @@ def resolve_character(name, conn=None):
     query = (
         "SELECT character_id, name, character_type, description, personality, "
         "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity, "
-        "level, xp, skills "
+        "level, xp, skills, personal_name, generation, dexterity "
         "FROM characters WHERE name = %s"
     )
     rows = database.fetch_all(query, (name.strip(),)) if conn is None else _fetch(conn, query, (name.strip(),))
@@ -98,7 +101,7 @@ def resolve_character(name, conn=None):
     if len(rows) > 1:
         return {"success": False, "error": f"Multiple characters named '{name}' found."}
     # Tolerant fallback: fuzzy match against all names.
-    return _fuzzy_resolve_character(name)
+    return _fuzzy_resolve_character(name, conn=conn)
 
 
 def _fetch(conn, query, params):
@@ -127,26 +130,51 @@ def _char_row(row):
         "level": row[12],
         "xp": row[13],
         "skills": _parse_json(row[14]),
+        # "Shelia" is the base name, "Shelia the 2nd" the full personal name.
+        "base_name": row[15],
+        "generation": row[16],
+        "personal_name": personal_name(row[15], row[16]),
+        "dexterity": row[17],
     }
 
 
-def _fuzzy_resolve_character(name):
-    rows = database.fetch_all(
+def personal_name(base_name, generation):
+    """A townsperson's name: "Shelia", then "Shelia the 2nd" and so on. None
+    for characters known only by their role."""
+    if not base_name or generation < 2:
+        return base_name
+    suffix = "th" if generation % 100 in (11, 12, 13) else {
+        1: "st", 2: "nd", 3: "rd"}.get(generation % 10, "th")
+    return f"{base_name} the {generation}{suffix}"
+
+
+def _names_of(char):
+    """Everything a character answers to: role, full and plain personal name."""
+    return [n for n in (char["name"], char["personal_name"], char["base_name"]) if n]
+
+
+def _name_score(name, char):
+    return max(_score(name, n) for n in _names_of(char))
+
+
+def _fuzzy_resolve_character(name, conn=None):
+    query = (
         "SELECT character_id, name, character_type, description, personality, "
         "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity, "
-        "level, xp, skills "
+        "level, xp, skills, personal_name, generation, dexterity "
         "FROM characters"
     )
-    candidates = sorted(
-        (( _score(name, r[1]), r) for r in rows), key=lambda pair: pair[0], reverse=True
-    )
-    matches = [r for score, r in candidates if score >= FUZZY_CUTOFF]
+    rows = database.fetch_all(query) if conn is None else _fetch(conn, query, ())
+    scored = [(_name_score(name, char), char) for char in map(_char_row, rows)]
+    # An exact (personal) name beats merely similar ones.
+    matches = ([char for score, char in scored if score == 1.0]
+               or [char for score, char in scored if score >= FUZZY_CUTOFF])
     if not matches:
         return {"success": False, "error": f"No character matching '{name}' was found."}
     if len(matches) == 1:
-        return {"success": True, "character": _char_row(matches[0])}
+        return {"success": True, "character": matches[0]}
     # Multiple materially different matches: report ambiguity.
-    names = sorted({r[1] for r in matches})
+    names = sorted({char["name"] for char in matches})
     return {
         "success": False,
         "ambiguous": True,
@@ -493,7 +521,7 @@ def characters_in_location(location_id, conn=None):
     query = (
         "SELECT character_id, name, character_type, description, personality, "
         "location_id, inventory_id, hp_current, hp_max, status, mood, mood_intensity, "
-        "level, xp, skills "
+        "level, xp, skills, personal_name, generation, dexterity "
         "FROM characters WHERE location_id = %s ORDER BY character_type, name"
     )
     rows = database.fetch_all(query, (location_id,)) if conn is None else _fetch(conn, query, (location_id,))
@@ -501,12 +529,14 @@ def characters_in_location(location_id, conn=None):
 
 
 def character_notes(character_id, limit=10, conn=None):
+    """Latest notes first, after the lineage note, which is never forgotten."""
     query = (
         "SELECT note_id, created_at, source, note FROM character_notes "
-        "WHERE character_id = %s ORDER BY created_at DESC, note_id DESC LIMIT %s"
+        "WHERE character_id = %s "
+        "ORDER BY COALESCE(source = %s, 0) DESC, created_at DESC, note_id DESC LIMIT %s"
     )
-    rows = database.fetch_all(query, (character_id, limit)) if conn is None else _fetch(
-        conn, query, (character_id, limit))
+    params = (character_id, LINEAGE_SOURCE, limit)
+    rows = database.fetch_all(query, params) if conn is None else _fetch(conn, query, params)
     return [
         {"note_id": r[0], "created_at": str(r[1]), "source": r[2], "note": r[3]}
         for r in rows
@@ -576,7 +606,7 @@ def resolve_entity_at_location(name, location_id):
 
     # Characters present in the location.
     for char in characters_in_location(location_id):
-        if _score(name, char["name"]) >= FUZZY_CUTOFF:
+        if _name_score(name, char) >= FUZZY_CUTOFF:
             candidates.append({"kind": "character", "entity": char})
 
     # Room-level inventory at the location.
@@ -601,7 +631,7 @@ def resolve_entity_at_location(name, location_id):
     exact = [
         c for c in candidates
         if (match_objects([c["entity"]], name) if c["kind"] == "object"
-            else _normalize(c["entity"]["name"]) == _normalize(name))
+            else _name_score(name, c["entity"]) == 1.0)
     ]
     candidates = exact or candidates
 

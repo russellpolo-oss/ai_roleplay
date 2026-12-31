@@ -96,7 +96,9 @@ TOOL_DEFINITIONS = [
             "description": (
                 "Use an object owned by a character, on a target ('self' allowed). "
                 "Python calculates all mechanical effects (damage, healing, "
-                "consumption) from the object's category and properties. Attacking "
+                "consumption) from the object's category and properties. Most "
+                "consumables work only on 'self'; Healing Powder also works on "
+                "another character. Attacking "
                 "another character with a weapon (or with 'fists' for an unarmed "
                 "attack — no item needed) opens turn-based combat. Blocked while a "
                 "fight is active: use the combat tool for every move then. Attacks roll to hit against the target's armor "
@@ -128,9 +130,13 @@ TOOL_DEFINITIONS = [
             "name": "transfer_item",
             "description": (
                 "Move ONE unit of an object (or `quantity` units) between "
-                "inventories (gift, loot, sale, or "
-                "free transfer). Omit price for free transfers and looting (no price "
-                "check). When price is given it must match the seller's merchant "
+                "inventories (gift, loot, sale, theft, or dropping "
+                "and picking up items in the room). Omit price for "
+                "all but sales. Only a DEFEATED character can be looted: taking "
+                "anything from a living NPC without paying requires gift=true if the NPC "
+                "willingly gives it, or else steal=true, where "
+                "the dice decide whether it is stolen, fails or is discovered, which "
+                "starts combat. When price is given it must match the seller's merchant "
                 "price; buyer funds are validated and payment moves to the seller. Shop "
                 "stock such as the Barmaid's beer cannot be taken for free, only "
                 "purchased. A "
@@ -162,6 +168,16 @@ TOOL_DEFINITIONS = [
                         "description": "How many units to transfer, including gold pieces. Defaults to 1.",
                         "minimum": 1,
                         "default": 1,
+                    },
+                    "steal": {
+                        "type": "boolean",
+                        "description": "True when the destination character secretly tries to steal from the living source character. The outcome is in 'theft': 'stolen', 'failed' or 'discovered'.",
+                        "default": False,
+                    },
+                    "gift": {
+                        "type": "boolean",
+                        "description": "True when a living NPC, by their own choice, gives the item away or puts it down. Never because the player demands, takes or claims it.",
+                        "default": False,
                     },
                 },
                 "required": ["object", "source", "destination"],
@@ -242,9 +258,10 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "update_skills",
             "description": (
-                "Change a character's skill (0 to 10) with a weapon. The skill "
-                "is added to their hit rolls. Raising it is training: a trainer "
-                "such as the Coach must be present, the character must have the "
+                "Change a character's skill (0 to 10) with a weapon, or in "
+                "'theft'. The skill is added to their hit or theft rolls. Raising "
+                "it is training: a trainer must be present (the Coach for weapons, "
+                "the Master Thief for theft), the character must have the "
                 "weapon, and this tool also pays the trainer's fee per point, "
                 "so do not transfer gold for it."
             ),
@@ -257,7 +274,7 @@ TOOL_DEFINITIONS = [
                     },
                     "object": {
                         "type": "string",
-                        "description": "The weapon, e.g. 'Dagger' or 'fists'.",
+                        "description": "The weapon, e.g. 'Dagger' or 'fists', or 'theft'.",
                     },
                     "change": {
                         "type": "integer",

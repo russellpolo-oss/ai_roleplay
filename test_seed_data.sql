@@ -9,18 +9,21 @@
 -- twice is idempotent). AUTO_INCREMENT tables get their ids pinned explicitly,
 -- so ids are deterministic in both databases:
 --   locations 1: The Tavern, 2: Town Square, 3: The Store, 4: The Inn,
---             5: Rented Room, 6: Barracks
+--             5: Rented Room, 6: Barracks, 7: Thieves' Guild
 --   inventory 1: Tavern Inventory, 2: Thorin, 3: Knight, 4: Barmaid,
 --             5-8: Town Square, Store, Inn, Rented Room, 9: Shopkeeper,
 --             10: Innkeeper, 11: Barracks, 12: Coach,
---             13: Nobleman
+--             13: Nobleman, 14: Thieves' Guild, 15: Master Thief
 --   objects 1-9: Sword, Plate Armor, Dagger, Gold Pieces, Glass of Beer,
 --                Empty Glass, Leather Armor, Hands, Potion
 --           10-19: shop goods, Room Key, Shop Ledger, Weapon Training,
---                  20: Flyer, 21: Silver Crown
+--                  20: Flyer, 21: Silver Crown, 22: Healing Powder,
+--                  23: Theft Training, 24: Signet Ring
 --   characters 1: Thorin, 2: Knight, 3: Barmaid, 4: Shopkeeper, 5: Innkeeper,
---              6: Coach, 7: Nobleman
---   missions 1-4
+--              6: Coach, 7: Nobleman, 8: Master Thief
+--   missions 1-5
+--
+-- When adding content, also add it to live_migrations.sql for existing games.
 --
 -- Locked rooms: an object of category "key" with {"unlocks": "<location>"}
 -- locks that location; a character must carry the key to enter. The Innkeeper
@@ -29,6 +32,9 @@
 -- offered by its giver, or by an object with {"missions": ["<title>"]} (Flyer).
 -- Training: whoever holds an item with {"trains_skills": true} (the Coach)
 -- teaches weapon skills for its merchant price per point; see update_skills.
+-- {"trains_skills": ["theft"]} (the Master Thief) teaches only what it lists.
+-- Succession: townspeople with a post have a personal_name and a starting_state
+-- (step 8). If defeated, they are replaced by their child; see succession.py.
 -- XP: an NPC's xp is what the player earns by defeating them; the player's is
 -- the running total.
 -- Buying surplus: whoever holds an item with {"buys_at_percent": N} (the Shop
@@ -76,7 +82,8 @@ INSERT INTO inventories (inventory_id, name) VALUES
   (6, 'Store Inventory'),
   (7, 'Inn Inventory'),
   (8, 'Rented Room Inventory'),
-  (11, 'Barracks Inventory');
+  (11, 'Barracks Inventory'),
+  (14, 'Thieves'' Guild Inventory');
 INSERT INTO locations (location_id, name, description, terrain, inventory_id) VALUES
   (1, 'The Tavern',
    'A warm common room with a crackling fireplace, wooden tables, sturdy chairs, and a long bar along the far wall.',
@@ -95,7 +102,10 @@ INSERT INTO locations (location_id, name, description, terrain, inventory_id) VA
    'indoor', 8),
   (6, 'Barracks',
    'A long stone hall with a sawdust floor, racks of practice weapons and a row of battered straw dummies.',
-   'indoor', 11);
+   'indoor', 11),
+  (7, 'Thieves'' Guild',
+   'A low, candlelit cellar behind an unmarked door. Dummies hung with little bells stand among crates of goods nobody asks about.',
+   'indoor', 14);
 
 INSERT INTO location_exits
   (exit_id, source_location_id, direction, destination_location_id, description) VALUES
@@ -108,7 +118,9 @@ INSERT INTO location_exits
   (7, 4, 'upstairs',   5, 'A staircase climbs to the guest room.'),
   (8, 5, 'downstairs', 4, 'The staircase leads back down to the front hall.'),
   (9, 2, 'south',      6, 'The clack of practice swords comes from the barracks.'),
-  (10, 6, 'outside',   2, 'The barracks gate leads back to the town square.');
+  (10, 6, 'outside',   2, 'The barracks gate leads back to the town square.'),
+  (11, 2, 'alley',     7, 'A narrow alley ends at an unmarked door with a peephole.'),
+  (12, 7, 'outside',   2, 'The unmarked door opens onto an alley by the town square.');
 
 -- 2. Character inventories (those of the locations were inserted in step 1)
 INSERT INTO inventories (inventory_id, name) VALUES
@@ -118,7 +130,8 @@ INSERT INTO inventories (inventory_id, name) VALUES
   (9, 'Shopkeeper'),
   (10, 'Innkeeper'),
   (12, 'Coach'),
-  (13, 'Nobleman');
+  (13, 'Nobleman'),
+  (15, 'Master Thief');
 
 -- 3. Object definitions (id pinned so live and test match). The definitions
 --    stay clean: game-rule attributes like generate_on_sale live on the
@@ -149,7 +162,11 @@ INSERT INTO objects (object_id, name, category, description, weight, value, prop
   (19, 'Weapon Training',   'service',    'A lesson with a weapon the student owns.', 0.0, 0, '{"trains_skills":true}'),
   -- Mission objects.
   (20, 'Flyer',             'notice',     'A weathered flyer nailed to the post of the well.', 0.0, 0, '{}'),
-  (21, 'Silver Crown',      'treasure',   'A slender silver crown set with tiny sapphires.', 1.0, 100, '{}');
+  (21, 'Silver Crown',      'treasure',   'A slender silver crown set with tiny sapphires.', 1.0, 100, '{}'),
+  (22, 'Healing Powder',    'consumable', 'A tiny packet of powder. Dusted on a wound, one''s own or another''s, it restores up to 3 HP.',
+   0.1, 3, '{"health":3,"use_on_others":true}'),
+  (23, 'Theft Training',    'service',    'A lesson in the art of taking things unnoticed.', 0.0, 0, '{"trains_skills":["theft"]}'),
+  (24, 'Signet Ring',       'treasure',   'A heavy gold ring engraved with a noble crest.', 0.1, 40, '{}');
 
 -- 4. Characters
 INSERT INTO characters
@@ -169,7 +186,9 @@ INSERT INTO characters
   (6, 'Coach', 'npc',      'A scarred, broad-shouldered veteran with a wooden practice sword under one arm.',
       'Gruff, demanding, fair', 6, 12, 10, 10, 30, 30, 1, 10),
   (7, 'Nobleman', 'npc',   'A pale young lord in a fine but travel-stained coat, lodging at the inn.',
-      'Anxious, formal, easily offended', 4, 13, 10, 10, 10, 10, 1, 10);
+      'Anxious, formal, easily offended', 4, 13, 10, 10, 10, 10, 1, 10),
+  (8, 'Master Thief', 'npc', 'A lean, grey-bearded man in soft boots whose hands are never quite where you last saw them.',
+      'Dry, patient, amused by clumsiness', 7, 15, 10, 18, 25, 25, 3, 50);
 
 -- 5. Starting stacks. One object_instances row per stack, so instance ids
 --    are deterministic: 1 Gold Pieces (Thorin), 2 Gold Pieces (Knight),
@@ -203,11 +222,15 @@ INSERT INTO object_instances (instance_id, object_id, properties_override, notes
   (20, 4, NULL, NULL),  -- Gold Pieces (Innkeeper)
   (22, 20, '{"flags": "non-transferable", "missions": ["The Missing Crown"]}',
    'REWARD! My silver crown was stolen, I believe by a knight. Return it to me at the inn and be paid handsomely. - A Nobleman'),  -- Flyer (Town Square)
-  (23, 21, NULL, NULL);  -- Silver Crown (Knight)
+  (23, 21, NULL, NULL),  -- Silver Crown (Knight)
+  (24, 22, '{"flags": "generate_on_sale,non-transferable"}', NULL),  -- Healing Powder (shop stock)
+  (25, 24, NULL, NULL),  -- Signet Ring (Nobleman)
+  (27, 4, NULL, NULL);  -- Gold Pieces (Master Thief)
 
 INSERT INTO object_instances (instance_id, object_id, visibility, properties_override) VALUES
   (18, 18, 'hidden', '{"flags": "non-transferable"}'),  -- Shop Ledger (Shopkeeper)
-  (21, 19, 'obvious', '{"flags": "non-transferable"}');  -- Weapon Training (Coach)
+  (21, 19, 'obvious', '{"flags": "non-transferable"}'),  -- Weapon Training (Coach)
+  (26, 23, 'obvious', '{"flags": "non-transferable"}');  -- Theft Training (Master Thief)
 
 INSERT INTO inventory_contents (inventory_id, instance_id, quantity) VALUES
   (2, 1, 10),   -- Thorin: 10 GP
@@ -232,11 +255,16 @@ INSERT INTO inventory_contents (inventory_id, instance_id, quantity) VALUES
   (10, 20, 20), -- Innkeeper: 20 GP
   (12, 21, 1),  -- Coach: Weapon Training
   (5, 22, 1),   -- Town Square: Flyer
-  (3, 23, 1);   -- Knight: Silver Crown
+  (3, 23, 1),   -- Knight: Silver Crown
+  (9, 24, 1),   -- Shopkeeper: Healing Powder master copy
+  (13, 25, 1),  -- Nobleman: Signet Ring
+  (15, 26, 1),  -- Master Thief: Theft Training
+  (15, 27, 30); -- Master Thief: 30 GP
 
 -- 6. Merchant prices: the Barmaid sells beer at 1 GP, the Shopkeeper his stock
 --    at full value, and the Innkeeper rents the room (sells its key) for 3 GP.
---    The Coach charges 10 GP per point of weapon skill.
+--    The Coach charges 10 GP per point of weapon skill, the Master Thief 10 GP
+--    per point of theft.
 INSERT INTO merchant_prices (character_id, object_id, price) VALUES
   (3, 5, 1),
   (4, 10, 1),
@@ -247,7 +275,9 @@ INSERT INTO merchant_prices (character_id, object_id, price) VALUES
   (4, 15, 30),
   (4, 16, 40),
   (5, 17, 3),
-  (6, 19, 10);
+  (6, 19, 10),
+  (4, 22, 3),
+  (8, 23, 10);
 
 -- 7. Missions
 INSERT INTO missions
@@ -272,6 +302,37 @@ INSERT INTO missions
    'The Knight has a grudge against the Shopkeeper. Take 20 gold from him, but leave him standing.', 2,
    '[{"type": "take_item", "object": "Gold Pieces", "from": "Shopkeeper", "quantity": 20}]',
    '[{"type": "defeated", "character": "Shopkeeper"}]',
-   '{"xp": 40, "objects": ["Elixir of Healing"]}');
+   '{"xp": 40, "objects": ["Elixir of Healing"]}'),
+  (5, 'Light Fingers',
+   'The Master Thief wants proof of talent: steal the Signet Ring from the Nobleman at the inn and bring it back. No bloodshed.', 8,
+   '[{"type": "give_item", "object": "Signet Ring", "to": "Master Thief"}]',
+   '[{"type": "defeated", "character": "Nobleman"}]',
+   '{"xp": 50, "gold": 30}');
+
+-- 8. Townspeople who are replaced when defeated: their names, whether the
+--    successor lost a mother or a father, and a snapshot of everything above to
+--    return to. Keep this step last. When changing it or their possessions,
+--    update the copy for existing games in live_migrations.sql too.
+UPDATE characters SET personal_name = 'Shelia',   starting_state = '{"parent":"mother"}' WHERE character_id = 3;
+UPDATE characters SET personal_name = 'Bertram',  starting_state = '{"parent":"father"}' WHERE character_id = 4;
+UPDATE characters SET personal_name = 'Rosalind', starting_state = '{"parent":"mother"}' WHERE character_id = 5;
+UPDATE characters SET personal_name = 'Gareth',   starting_state = '{"parent":"father"}' WHERE character_id = 6;
+UPDATE characters SET personal_name = 'Silas',    starting_state = '{"parent":"father"}' WHERE character_id = 8;
+
+UPDATE characters c SET starting_state = JSON_OBJECT(
+  'parent', JSON_VALUE(c.starting_state, '$.parent'),
+  'level', c.level, 'xp', c.xp, 'skills', JSON_COMPACT(c.skills),
+  'mood', c.mood, 'mood_intensity', c.mood_intensity,
+  'items', JSON_COMPACT((
+    SELECT JSON_ARRAYAGG(JSON_OBJECT(
+      'object', o.name, 'quantity', ic.quantity,
+      'custom_name', oi.custom_name, 'condition_value', oi.condition_value,
+      'visibility', oi.visibility, 'notes', oi.notes,
+      'properties_override', JSON_COMPACT(oi.properties_override))
+      ORDER BY oi.instance_id)
+    FROM inventory_contents ic JOIN object_instances oi ON oi.instance_id = ic.instance_id
+    JOIN objects o ON o.object_id = oi.object_id
+    WHERE ic.inventory_id = c.inventory_id)))
+WHERE c.starting_state IS NOT NULL;
 
 COMMIT;

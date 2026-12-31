@@ -18,7 +18,7 @@ Criteria judged from the current state of the world:
 Criteria counted from actions taken while the mission is active:
   {"type": "give_item", "object": "Silver Crown", "to": "Nobleman"}
   {"type": "take_item", "object": "Gold Pieces", "from": "Shopkeeper", "quantity": 20}
-"quantity" defaults to 1. A purchase does not count as take_item.
+"quantity" defaults to 1. A purchase or a gift does not count as take_item.
 
 A mission is offered by its giver (giver_character_id) and by any object, such
 as a flyer, whose properties list it: {"missions": ["<title>"]}.
@@ -283,7 +283,7 @@ def _count(mission, char, event):
                 matches = _same(event["from"], char["name"]) and _same(event["to"], c["to"])
             elif c["type"] == "take_item":
                 matches = (_same(event["to"], char["name"]) and _same(event["from"], c["from"])
-                           and not event["payment_gp"])
+                           and not event["payment_gp"] and not event.get("gift"))
             else:
                 continue
             if matches and _same(event["object"], c["object"]):

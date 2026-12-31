@@ -12,6 +12,7 @@ import entities
 from mechanics import use_object_on_target
 import mechanics
 import missions
+import succession
 
 
 class _Refused(Exception):
@@ -66,6 +67,7 @@ def get_location():
         ]
         character_views.append({
             "name": char["name"],
+            "personal_name": char["personal_name"],
             "character_type": char["character_type"],
             "description": char["description"],
             "personality": char["personality"],
@@ -76,6 +78,7 @@ def get_location():
             "status": char["status"],
             "level": char["level"],
             "xp": char["xp"],
+            "dexterity": char["dexterity"],
             "skills": char["skills"],
             "carried_objects": _carried_views(char, carried),
             "recent_notes": entities.character_notes(char["character_id"], limit=5),
@@ -171,6 +174,7 @@ def inspect_entity(entity):
             results.append({
                 "kind": "character",
                 "name": char["name"],
+                "personal_name": char["personal_name"],
                 "character_type": char["character_type"],
                 "description": char["description"],
                 "personality": char["personality"],
@@ -181,6 +185,7 @@ def inspect_entity(entity):
                 "status": char["status"],
                 "level": char["level"],
                 "xp": char["xp"],
+                "dexterity": char["dexterity"],
                 "skills": char["skills"],
                 "visible_equipment": _carried_views(char, [
                     obj for obj in carried if obj["visibility"] in ("obvious", "inspect")]),
@@ -293,7 +298,8 @@ def use_object(character, object, target):
     return _run_tool(lambda conn: use_object_on_target(character, object, target))
 
 
-def transfer_item(object, source, destination, price=None, quantity=1):
+def transfer_item(object, source, destination, price=None, quantity=1, steal=False,
+                  gift=False):
     """Tool 5: Move a physical object between inventories.
 
     `source` and `destination` are characters, or one of them the location
@@ -307,6 +313,13 @@ def transfer_item(object, source, destination, price=None, quantity=1):
     match the seller's merchant_prices entry; the buyer's funds are validated;
     payment moves to the seller. The whole operation runs in one transaction
     with row locks; any failure rolls everything back.
+
+    A living NPC cannot be looted: their belongings leave for free only with
+    gift=True (the NPC willingly gives or puts down the item) or by theft.
+    Items lying in the room can always be picked up.
+    With steal=True the destination tries to steal from a living source. The
+    dice decide (mechanics.attempt_theft), and the result's "theft" is
+    "stolen", "failed" or "discovered"; the last opens combat.
     """
     for check in (
         entities.validate_identifier(object, "object"),
@@ -319,12 +332,35 @@ def transfer_item(object, source, destination, price=None, quantity=1):
         return {"success": False, "error": "price must be a non-negative integer or None."}
     if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity < 1:
         return {"success": False, "error": "quantity must be a positive integer."}
+    if not isinstance(steal, bool):
+        return {"success": False, "error": "steal must be true or false."}
+    if not isinstance(gift, bool):
+        return {"success": False, "error": "gift must be true or false."}
+    if steal and price:
+        return {"success": False, "error": "A theft has no price: omit it."}
+    if gift and (steal or price):
+        return {"success": False, "error": "A gift is neither stolen nor paid for."}
 
     return _run_tool(lambda conn: _transfer_in_txn(
-        conn, object, source, destination, price, quantity), transfer=True)
+        conn, object, source, destination, None if steal or gift else price, quantity, steal, gift),
+        transfer=True)
 
 
-def _transfer_in_txn(conn, object_name, source_name, destination_name, price, quantity):
+def _theft_problem(conn, source, destination, from_location, to_location):
+    """Why `destination` cannot even try to steal from `source`, or None."""
+    if from_location or to_location:
+        return "Only a character can steal, and only from another character."
+    if destination["hp_current"] <= 0:
+        return f"{destination['name']} is defeated and cannot steal."
+    if source["hp_current"] <= 0:
+        return f"{source['name']} is defeated: loot them instead, without steal."
+    if mechanics._active_fight(conn):
+        return "Nobody can steal during a fight."
+    return None
+
+
+def _transfer_in_txn(conn, object_name, source_name, destination_name, price, quantity,
+                     steal=False, gift=False):
     parties = _resolve_parties(conn, source_name, destination_name)
     if not parties["success"]:
         return parties
@@ -332,6 +368,10 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
     from_location, is_location = parties["from_location"], parties["to_location"]
     if price is not None and (from_location or is_location):
         return {"success": False, "error": "A location cannot buy or sell: omit the price."}
+    if steal:
+        problem = _theft_problem(conn, source, destination, from_location, is_location)
+        if problem:
+            return {"success": False, "error": problem}
 
     # The specific item(s) meant, e.g. "Potion #8"; `held` may be several
     # interchangeable copies.
@@ -389,6 +429,22 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
                     "error": (f"{source['name']} has only {available} x {obj['name']} "
                               f"to transfer, not {quantity}."),
                 }
+
+        # Only the defeated can be looted. This also covers making a living NPC
+        # drop an item for someone else to pick up. Gifts must be declared, and
+        # nobody gives presents in the middle of a fight.
+        if (price is None and not steal and not from_location
+                and source["name"] != entities.ACTIVE_PLAYER and source["hp_current"] > 0):
+            if not gift:
+                return {
+                    "success": False,
+                    "error": (f"{source['name']} is not defeated, so their belongings cannot be "
+                              "taken. To attempt a theft, call again with steal=true. Only if "
+                              f"{source['name']} willingly gives it away, use gift=true."),
+                }
+            if mechanics._active_fight(conn):
+                return {"success": False,
+                        "error": f"{source['name']} gives nothing away during a fight."}
 
         # One piece of armor at a time: the destination must drop whatever
         # armor it holds before taking new armor. Applies to ALL transfers of
@@ -451,6 +507,12 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
                     ),
                 }
 
+        theft = None
+        if steal:
+            theft = mechanics.attempt_theft(conn, destination, source, obj["name"])
+            if theft["outcome"] != "stolen":
+                return _failed_theft(theft, obj, source, destination)
+
         if generated:
             _generate_item(cursor, destination["inventory_id"], obj["object_id"], quantity)
         elif category == "currency":
@@ -475,7 +537,13 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
     }
     if generated:
         result["generated"] = True
-    if payment:
+    if gift:
+        result["gift"] = True
+    if theft:
+        result.update(theft=theft["outcome"], rolls=theft["rolls"], message=(
+            f"{destination['name']} steals {quantity} x {obj['name']} from "
+            f"{source['name']}, who notices nothing."))
+    elif payment:
         result["message"] = (
             f"{destination['name']} paid {payment} GP to {source['name']} "
             f"for {quantity} x {obj['name']}."
@@ -484,6 +552,25 @@ def _transfer_in_txn(conn, object_name, source_name, destination_name, price, qu
         result["message"] = (
             f"Transferred {quantity} x {obj['name']} from {source['name']} to {destination['name']}."
         )
+    return result
+
+
+def _failed_theft(theft, obj, source, destination):
+    """Tool result for a theft that moved nothing. It is a "success" because
+    the attempt took place, and a fight it started must be saved."""
+    thief, victim = destination["name"], source["name"]
+    result = {
+        "success": True, "theft": theft["outcome"], "rolls": theft["rolls"],
+        "object": obj["name"], "from": victim, "to": thief,
+        "quantity_moved": 0, "payment_gp": 0,
+    }
+    if theft["outcome"] == "discovered":
+        result["combat"] = mechanics._combat_status_dict(thief, victim, ended=False)
+        result["message"] = (f"{victim} catches {thief} trying to steal {obj['name']}! Nothing "
+                             f"is stolen. Combat begins, and it is {victim}'s turn.")
+    else:
+        result["message"] = (f"{thief} finds no chance to steal {obj['name']}. Nothing is "
+                             f"stolen, and {victim} notices nothing.")
     return result
 
 
@@ -703,7 +790,8 @@ def move_character(character, destination):
     the exit. Refused if there is no such exit, the way is locked and the
     character has no key, or the character is defeated, in a fight, or a
     merchant (who stays at their post). When the active player moves, the
-    result includes the new scene, as get_location returns it.
+    result includes the new scene, as get_location returns it, and any
+    townsperson lying defeated there has been replaced (see succession.py).
     """
     for check in (
         entities.validate_identifier(character, "character"),
@@ -760,13 +848,18 @@ def _move_in_txn(conn, character_name, destination):
             (way["location_id"], char["character_id"]))
     finally:
         cursor.close()
-    return {
+    result = {
         "success": True,
         "character": name,
         "from": origin["name"],
         "to": way["destination"],
         "message": f"{name} goes from {origin['name']} to {way['destination']}.",
     }
+    if name == entities.ACTIVE_PLAYER:
+        newcomers = succession.replace_defeated(conn, way["location_id"])
+        if newcomers:
+            result["newcomers"] = newcomers
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -774,6 +867,7 @@ def _move_in_txn(conn, character_name, destination):
 # ---------------------------------------------------------------------------
 
 MAX_SKILL = 10
+THEFT_NAMES = ("theft", "steal", "stealing", "thieving", "theft training")
 
 
 def _valid_change(change):
@@ -783,12 +877,13 @@ def _valid_change(change):
 
 
 def update_skills(character, object, change):
-    """Tool 8: Change a character's skill with a weapon by `change`.
+    """Tool 8: Change a character's skill with a weapon, or in theft, by `change`.
 
     Skills are stored per weapon type, e.g. {"dagger": 1}, from 0 to 10, and
     add to the hit roll. RAISING a skill is training: a trainer (the Coach)
     must be present, the character must have the weapon, and the trainer's fee
     per point is paid in the same transaction. Lowering a skill is free.
+    object="theft" is the skill of stealing, taught by the Master Thief.
     """
     for check in (
         entities.validate_identifier(character, "character"),
@@ -807,10 +902,13 @@ def _update_skills_in_txn(conn, character_name, object_name, change):
     char = resolved["character"]
     name = char["name"]
 
-    weapon = mechanics.resolve_weapon(conn, char, object_name, must_hold=change > 0)
-    if not weapon["success"]:
-        return weapon
-    weapon_name = weapon["object"]["name"]
+    if entities._normalize(object_name) in THEFT_NAMES:
+        weapon_name = mechanics.THEFT_SKILL
+    else:
+        weapon = mechanics.resolve_weapon(conn, char, object_name, must_hold=change > 0)
+        if not weapon["success"]:
+            return weapon
+        weapon_name = weapon["object"]["name"]
     skill = weapon_name.lower()
 
     current = int(char["skills"].get(skill, 0))
@@ -828,10 +926,10 @@ def _update_skills_in_txn(conn, character_name, object_name, change):
             return {"success": False, "error": f"{name} is defeated and cannot train."}
         if mechanics._active_fight(conn):
             return {"success": False, "error": "Nobody can train during a fight."}
-        trainer, price = _find_trainer(conn, char)
+        trainer, price = _find_trainer(conn, char, skill)
         if trainer is None:
             return {"success": False,
-                    "error": f"There is nobody here who can train {name}."}
+                    "error": f"There is nobody here who can train {name} in {weapon_name}."}
         fee = price * change
         gold_id = entities.resolve_currency_instance_id(None, conn=conn)
         gold = entities.get_quantity(char["inventory_id"], gold_id, conn=conn)
@@ -864,14 +962,19 @@ def _update_skills_in_txn(conn, character_name, object_name, change):
     }
 
 
-def _find_trainer(conn, student):
+def _find_trainer(conn, student, skill):
     """(trainer, fee per point) for a trainer in the student's location who is
-    able to teach, or (None, None)."""
+    able to teach `skill`, or (None, None). An item's "trains_skills" is true
+    for every weapon, or a list of other skills such as ["theft"]."""
+    def teaches(trains):
+        return skill in trains if isinstance(trains, list) else (
+            bool(trains) and skill != mechanics.THEFT_SKILL)
+
     for other in entities.characters_in_location(student["location_id"], conn=conn):
         if other["character_id"] == student["character_id"] or other["hp_current"] <= 0:
             continue
         for obj in entities.objects_in_inventory(other["inventory_id"], conn=conn):
-            if obj["properties"].get("trains_skills"):
+            if teaches(obj["properties"].get("trains_skills")):
                 price = entities.merchant_price(
                     other["character_id"], obj["object_id"], conn=conn)
                 if price is not None:

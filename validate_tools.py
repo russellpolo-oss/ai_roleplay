@@ -9,6 +9,7 @@ Run:  python validate_tools.py
 
 import inspect
 import json
+import re
 import sys
 from unittest import mock
 
@@ -71,7 +72,7 @@ def check_signatures():
         "inspect_entity": ["entity"],
         "interact": ["npc_identifier", "action", "new_mood", "new_mood_intensity"],
         "use_object": ["character", "object", "target"],
-        "transfer_item": ["object", "source", "destination", "price", "quantity"],
+        "transfer_item": ["object", "source", "destination", "price", "quantity", "steal", "gift"],
         "combat": ["character", "action", "weapon", "target"],
         "move_character": ["character", "destination"],
         "update_skills": ["character", "object", "change"],
@@ -124,7 +125,8 @@ def check_tool_definitions():
         # Type checks
         type_checks = {
             "interact": {"new_mood_intensity": "integer"},
-            "transfer_item": {"price": "integer", "quantity": "integer"},
+            "transfer_item": {"price": "integer", "quantity": "integer", "steal": "boolean",
+                              "gift": "boolean"},
             "update_skills": {"change": "integer"},
             "update_xp": {"change": "integer"},
         }
@@ -155,7 +157,8 @@ REQUIRED_TABLES = {
     "characters": ["character_id", "name", "character_type", "description", "personality",
                    "location_id", "inventory_id", "strength", "dexterity", "constitution",
                    "intelligence", "wisdom", "charisma", "hp_current", "hp_max",
-                   "status", "mood", "mood_intensity", "level", "xp", "skills"],
+                   "status", "mood", "mood_intensity", "level", "xp", "skills",
+                   "personal_name", "generation", "starting_state"],
     "missions": ["mission_id", "title", "description", "giver_character_id",
                  "success_criteria", "failure_criteria", "rewards"],
     "character_missions": ["character_id", "mission_id", "status", "progress"],
@@ -200,6 +203,12 @@ def _held(char_name, obj_name, conn=None):
         entities.objects_in_inventory(char["inventory_id"], conn=conn), obj_name)
 
 
+def _steal(obj, victim, quantity=1, roll=20):
+    """Thorin tries to steal, with a scripted d20."""
+    with mock.patch("mechanics._roll_die", lambda sides: roll):
+        return game_tools.transfer_item(obj, victim, "Thorin", quantity=quantity, steal=True)
+
+
 def check_starting_world():
     problems = []
 
@@ -241,7 +250,7 @@ def check_starting_world():
                 problems.append(f"Barmaid beer price {price}, expected 1")
     progress = {r[0]: r[1:] for r in database.fetch_all("SELECT name, level, xp FROM characters")}
     for name, actual in progress.items():
-        expected = {"Thorin": (1, 0), "Knight": (3, 100)}.get(name, (1, 10))
+        expected = {"Thorin": (1, 0), "Knight": (3, 100), "Master Thief": (3, 50)}.get(name, (1, 10))
         if actual != expected:
             problems.append(f"{name} (level, xp) is {actual}, expected {expected}")
     ok = not problems
@@ -616,7 +625,7 @@ def check_different_potions():
         got = _held("Knight", "Potion", conn)
         if [o["notes"] for o in got] != ["Poison"]:
             problems.append(f"transferring {labels[1]} gave the Knight {got}")
-        game_tools.transfer_item("Potion", "Knight", "Thorin")  # his only one
+        _steal("Potion", "Knight")  # his only one
 
         res = game_tools.use_object("Thorin", labels[1], "self")
         if hp() != 25 or res.get("damage") != 5 or _held("Thorin", "Poison", conn):
@@ -696,9 +705,9 @@ def check_no_duplication():
         "buys two, gifts one": ([(beer, "Barmaid", "Thorin", 1)] * 2
                                 + [(beer, "Thorin", "Knight")],
                                 (1, 1, 1), (8, 100, 2), ["Barmaid"]),
-        "gifts beer back, takes one": ([(beer, "Barmaid", "Thorin", 1),
+        "gifts beer back, Knight steals it": ([(beer, "Barmaid", "Thorin", 1),
                                         (beer, "Thorin", "Barmaid"),
-                                        (beer, "Barmaid", "Knight")],
+                                        (beer, "Barmaid", "Knight", None, 1, True)],
                                        (0, 1, 1), (9, 100, 1), ["Barmaid"]),
         "buys 3 at once, gifts 1": ([(beer, "Barmaid", "Thorin", 1, 3),
                                      (beer, "Thorin", "Knight")],
@@ -714,7 +723,8 @@ def check_no_duplication():
     problems = []
     for label, (transfers, beers, golds, masters) in scenarios.items():
         def _op(conn):
-            results = [game_tools.transfer_item(*args) for args in transfers]
+            with mock.patch("mechanics._roll_die", lambda sides: sides):  # thefts succeed
+                results = [game_tools.transfer_item(*args) for args in transfers]
             flagged = [
                 r[0] for r in entities._fetch(
                     conn, "SELECT c.name FROM characters c "
@@ -783,8 +793,8 @@ def check_armor_rule():
     take the Knight's Plate Armor; after dropping the leather he may."""
     def _op(conn):
         problems = []
-        blocked = game_tools.transfer_item("Plate Armor", "Knight", "Thorin")
-        if blocked.get("success"):
+        blocked = _steal("Plate Armor", "Knight")
+        if blocked.get("success") or "already wearing" not in blocked["error"]:
             problems.append("second armor accepted while holding leather armor")
         # The rule is per-inventory: any holder of armor is blocked from
         # receiving another piece. The Knight's Plate Armor correctly blocks
@@ -922,7 +932,7 @@ def check_movement():
     its own description, exits and occupants."""
     def _op(conn):
         problems = []
-        square = {"The Tavern", "The Store", "The Inn", "Barracks"}
+        square = {"The Tavern", "The Store", "The Inn", "Barracks", "Thieves' Guild"}
         for destination, name, exits, others in [
             ("outside", "Town Square", square, set()),
             ("the store", "The Store", {"Town Square"}, {"Shopkeeper"}),
@@ -931,6 +941,8 @@ def check_movement():
             ("outside", "Town Square", square, set()),
             ("south", "Barracks", {"Town Square"}, {"Coach"}),
             ("Town Square", "Town Square", square, set()),
+            ("thieves guild", "Thieves' Guild", {"Town Square"}, {"Master Thief"}),
+            ("outside", "Town Square", square, set()),
             ("The Tavern", "The Tavern", {"Town Square"}, {"Knight", "Barmaid"}),
         ]:
             scene = _go(destination)["scene"]
@@ -1224,7 +1236,7 @@ def check_training():
                    "JOIN objects o USING (object_id) SET ic.quantity = 500 "
                    "WHERE o.name = 'Gold Pieces' AND ic.inventory_id = %s",
              (_character("Coach", conn)["inventory_id"],))
-        game_tools.transfer_item("Gold Pieces", "Coach", "Thorin", None, 200)
+        _steal("Gold Pieces", "Coach", 200)
         train("Thorin", "fists", 2)
         train("Thorin", "dagger", 9)
         if state() != ({"dagger": 10, "hands": 2}, 90, 410):
@@ -1445,7 +1457,7 @@ def check_mission_success():
         expect("giving a second beer", res, [], (25, 13))
 
         # Fetch and deliver: having the crown is not enough.
-        res = game_tools.transfer_item("Silver Crown", "Knight", "Thorin")
+        res = _steal("Silver Crown", "Knight")
         _go("Town Square")
         game_tools.mission("accept", "The Missing Crown")
         res = game_tools.move_character("Thorin", "The Inn")
@@ -1462,12 +1474,12 @@ def check_mission_success():
         # A counted goal, reached in two steps; bought goods do not count.
         _go("Town Square", "The Store")
         game_tools.transfer_item("Torch", "Shopkeeper", "Thorin", 1)
-        res = game_tools.transfer_item("Gold Pieces", "Shopkeeper", "Thorin", None, 12)
+        res = _steal("Gold Pieces", "Shopkeeper", 12)
         expect("taking 12 gold", res, [], (95, 49))
         view = game_tools.mission("review", "A Quiet Robbery")["mission"]
         if "12 of 20" not in view["to_succeed"][0]:
             problems.append(f"progress is not shown: {view}")
-        res = game_tools.transfer_item("Gold Pieces", "Shopkeeper", "Thorin", None, 8)
+        res = _steal("Gold Pieces", "Shopkeeper", 8)
         expect("taking 8 more", res, [("A Quiet Robbery", done)], (135, 57))
         if _quantity("Thorin", "Elixir of Healing", conn) != 1:
             problems.append("the Elixir reward is missing")
@@ -1490,7 +1502,7 @@ def check_mission_failure():
         game_tools.mission("accept", "A Quiet Robbery")
         game_tools.mission("accept", "A Peace Offering")
         _go("Town Square", "The Store")
-        game_tools.transfer_item("Gold Pieces", "Shopkeeper", "Thorin", None, 19)
+        _steal("Gold Pieces", "Shopkeeper", 19)
         _sql(conn, "UPDATE characters SET hp_current = 8 WHERE name = 'Shopkeeper'")
         game_tools.use_object("Thorin", "Dagger", "Shopkeeper")
         res = game_tools.combat("Thorin", "attack", "Dagger")
@@ -1523,6 +1535,120 @@ def check_mission_failure():
         return problems
 
     return _run_rolled_back(_op, "killing the merchant fails the robbery; no reward")
+
+
+def check_succession():
+    """A defeated townsperson is replaced by their child, but only once the
+    player has left and come back."""
+    def _op(conn):
+        problems = []
+
+        def expect(label, actual, expected):
+            if actual != expected:
+                problems.append(f"{label}: got {actual!r}, expected {expected!r}")
+
+        def state(name):
+            """Everything that must return to its starting value."""
+            char = _character(name, conn)
+            goods = [{k: v for k, v in o.items() if k != "instance_id"}
+                     for o in entities.objects_in_inventory(char["inventory_id"], conn=conn)]
+            return ({k: v for k, v in char.items() if k not in ("generation", "personal_name")},
+                    goods, entities.merchant_prices(char["character_id"], conn=conn))
+
+        def notes(name):
+            return entities.character_notes(
+                _character(name, conn)["character_id"], limit=5, conn=conn)
+
+        townspeople = ("Barmaid", "Shopkeeper", "Innkeeper", "Coach", "Master Thief")
+        start = {name: state(name) for name in townspeople}
+
+        # Defeat the Shopkeeper for real, with changes that must not survive.
+        _go("Town Square", "The Store")
+        game_tools.interact("Bertram", "is insulted by Thorin", "furious", 9)
+        game_tools.transfer_item("Dagger", "Thorin", "Shopkeeper")
+        game_tools.update_xp("Shopkeeper", 7)
+        _sql(conn, "UPDATE characters SET hp_current = 1, skills = '{\"club\": 2}' "
+                   "WHERE name = 'Shopkeeper'")
+        with mock.patch.object(mechanics, "_roll_die", side_effect=lambda sides: sides):
+            hit = game_tools.use_object("Thorin", "fists", "Bertram")
+        expect("defeated", hit.get("target_defeated"), True)
+        expect("looting", game_tools.transfer_item(
+            "Gold Pieces", "Shopkeeper", "Thorin", quantity=60).get("success"), True)
+        expect("HP while the player stays", _character("Shopkeeper", conn)["hp_current"], 0)
+        gold = _quantity("Thorin", "Gold Pieces", conn)
+
+        expect("newcomers elsewhere", _go("Town Square").get("newcomers"), None)
+        expect("name before the return", _character("Shopkeeper", conn)["personal_name"], "Bertram")
+        arrival = _go("The Store")
+        expect("newcomers", arrival.get("newcomers"),
+               ["Bertram the 2nd has taken over as Shopkeeper from their father, Bertram."])
+        expect("reset Shopkeeper", state("Shopkeeper"), start["Shopkeeper"])
+        expect("the player's gold", _quantity("Thorin", "Gold Pieces", conn), gold)
+        view = next(c for c in arrival["scene"]["characters"] if c["name"] == "Shopkeeper")
+        expect("name in the scene", view["personal_name"], "Bertram the 2nd")
+        expect("memories", [n["source"] for n in view["recent_notes"]], ["lineage"])
+        if "my father, Bertram, who" not in view["recent_notes"][0]["note"]:
+            problems.append(f"wrong memory: {view['recent_notes']}")
+        expect("shop open again", game_tools.transfer_item(
+            "Torch", "Bertram the 2nd", "Thorin", 1).get("success"), True)
+        for name in ("Bertram", "bertram the 2nd", "Shopkeeper"):
+            seen = game_tools.inspect_entity(name).get("entity", {})
+            expect(f"inspecting {name}", seen.get("name"), "Shopkeeper")
+
+        # The memory outlasts newer notes, and the living are left alone.
+        for i in range(6):
+            game_tools.interact("Shopkeeper", f"small talk {i}", "calm", 2)
+        expect("memory after small talk", notes("Shopkeeper")[0]["source"], "lineage")
+        _go("Town Square")
+        expect("newcomers for a living NPC", _go("The Store").get("newcomers"), None)
+        expect("mood of a living NPC", _character("Shopkeeper", conn)["mood"], "calm")
+
+        # Another generation, and the other townspeople.
+        for name, place, message in (
+            ("Shopkeeper", "The Store", "Bertram the 3rd has taken over as Shopkeeper "
+                                        "from their father, Bertram the 2nd."),
+            ("Innkeeper", "The Inn", "Rosalind the 2nd has taken over as Innkeeper "
+                                     "from their mother, Rosalind."),
+            ("Coach", "Barracks", "Gareth the 2nd has taken over as Coach "
+                                  "from their father, Gareth."),
+            ("Master Thief", "Thieves' Guild", "Silas the 2nd has taken over as Master Thief "
+                                               "from their father, Silas."),
+            ("Barmaid", "The Tavern", "Shelia the 2nd has taken over as Barmaid "
+                                      "from their mother, Shelia."),
+        ):
+            _sql(conn, "UPDATE characters SET hp_current = 0, status = 'defeated' "
+                       "WHERE name IN (%s, 'Knight')", (name,))
+            if _place("Thorin", conn) != "Town Square":
+                _go("Town Square")
+            expect(f"new {name}", _go(place).get("newcomers"), [message])
+            expect(f"reset {name}", state(name), start[name])
+            expect(f"memories of {name}", len(notes(name)), 1)
+        expect("the Knight stays down", _character("Knight", conn)["hp_current"], 0)
+        return problems
+
+    return _run_rolled_back(_op, "the next generation takes over on return, fully reset")
+
+
+def check_succession_data():
+    """Ordinals, and the starting states copied into live_migrations.sql."""
+    import promote_test_data
+    problems = []
+    for generation, expected in ((1, "Shelia"), (2, "Shelia the 2nd"), (3, "Shelia the 3rd"),
+                                 (4, "Shelia the 4th"), (11, "Shelia the 11th"),
+                                 (21, "Shelia the 21st"), (112, "Shelia the 112th")):
+        actual = entities.personal_name("Shelia", generation)
+        if actual != expected:
+            problems.append(f"generation {generation} is {actual!r}")
+    with open(promote_test_data.MIGRATIONS_SQL_PATH, encoding="utf-8") as f:
+        migrated = {name: (personal, json.loads(state)) for personal, state, name in re.findall(
+            r"SET personal_name = '(.*?)', starting_state =\s+'(.*?)'\s+WHERE name = '(.*?)'",
+            f.read())}
+    seeded = {r[0]: (r[1], json.loads(r[2])) for r in database.fetch_all(
+        "SELECT name, personal_name, starting_state FROM characters "
+        "WHERE starting_state IS NOT NULL")}
+    if len(seeded) != 5 or migrated != seeded:
+        problems.append("live_migrations.sql and test_seed_data.sql give different starting states")
+    return not problems, "; ".join(problems) or "ordinals right; migration matches the seed"
 
 
 def check_looting():
@@ -1568,6 +1694,243 @@ def check_looting():
         return False, "looting check produced no result"
     return not problems, "; ".join(problems) if problems else \
         "shop beer can only be purchased; ordinary items can be looted"
+
+
+def check_no_looting_the_living():
+    """Nothing leaves a living NPC for free, by any route, until defeated."""
+    def _op(conn):
+        problems = []
+        transfer = game_tools.transfer_item
+
+        def belongings():
+            return [(o["label"], o["quantity"]) for name in ("Knight", "Barmaid", "Thorin")
+                    for o in entities.objects_in_inventory(
+                        _character(name, conn)["inventory_id"], conn=conn)]
+
+        before = belongings()
+        for label, args in (
+            ("taking", ("Sword", "Knight", "Thorin")),
+            ("taking gold", ("Gold Pieces", "Knight", "Thorin", None, 5)),
+            ("dropping it for him", ("Sword", "Knight", "here")),
+            ("passing it on", ("Sword", "Knight", "Barmaid")),
+        ):
+            res = transfer(*args)
+            if res.get("success") or "not defeated" not in res.get("error", ""):
+                problems.append(f"{label}: {res}")
+        res = transfer("Sword", "Knight", "Thorin", 0)
+        if res.get("success"):
+            problems.append(f"price 0: {res}")
+        if belongings() != before:
+            problems.append("a refusal moved something")
+
+        # The player's own gifts are free, and a defeated owner can be looted.
+        if not transfer("Dagger", "Thorin", "Knight").get("success"):
+            problems.append("Thorin could not give a gift")
+        _sql(conn, "UPDATE characters SET hp_current = 0 WHERE name = 'Knight'")
+        for args in (("Sword", "Knight", "Thorin"), ("Dagger", "Knight", "Thorin")):
+            res = transfer(*args)
+            if not res.get("success") or "theft" in res:
+                problems.append(f"looting the defeated Knight: {res}")
+        return problems
+
+    return _run_rolled_back(_op, "living NPCs keep their belongings; the defeated can be looted")
+
+
+def check_gifts_and_pickup():
+    """A living NPC may give things away; anything in the room can be taken."""
+    def _op(conn):
+        problems = []
+        transfer = game_tools.transfer_item
+
+        def expect(label, result, ok, error=""):
+            if bool(result.get("success")) != ok or error not in result.get("error", ""):
+                problems.append(f"{label}: {result}")
+
+        held = lambda name, item: _quantity(name, item, conn)
+        expect("gift of gold", transfer("Gold Pieces", "Knight", "Thorin", quantity=5, gift=True), True)
+        if (held("Thorin", "Gold Pieces"), held("Knight", "Gold Pieces")) != (15, 95):
+            problems.append("the gift of gold did not arrive")
+        expect("gift to an NPC", transfer("Sword", "Knight", "Barmaid", gift=True), True)
+        expect("shop stock as a gift", transfer("Glass of Beer", "Barmaid", "Thorin", gift=True),
+               False, "only be purchased")
+        expect("gift and theft", transfer("Sword", "Barmaid", "Thorin", steal=True, gift=True), False)
+        expect("gift with a price", transfer("Sword", "Barmaid", "Thorin", 5, gift=True), False)
+        expect("gift as text", transfer("Sword", "Barmaid", "Thorin", gift="yes"), False)
+        expect("plain taking", transfer("Sword", "Barmaid", "Thorin"), False, "not defeated")
+
+        # Picking up: what an NPC put down, and what the player dropped.
+        expect("NPC puts it down", transfer("Sword", "Barmaid", "here", gift=True), True)
+        expect("picking it up", transfer("Sword", "here", "Thorin"), True)
+        expect("dropping", transfer("Dagger", "Thorin", "here"), True)
+        expect("picking up by room name", transfer("Dagger", "The Tavern", "Thorin"), True)
+        if (held("Thorin", "Sword"), held("Thorin", "Dagger")) != (1, 1):
+            problems.append("a picked-up item is missing")
+
+        # A gift is not a robbery.
+        game_tools.mission("accept", "A Quiet Robbery")
+        _go("Town Square", "The Store")
+        res = transfer("Gold Pieces", "Shopkeeper", "Thorin", quantity=20, gift=True)
+        expect("gift from the Shopkeeper", res, True)
+        if _updates(res):
+            problems.append(f"a gift completed the robbery: {res}")
+        if _steal("Gold Pieces", "Shopkeeper", roll=2).get("theft") != "discovered":
+            problems.append("the theft was not discovered")
+        expect("gift during a fight", transfer("Gold Pieces", "Shopkeeper", "Thorin", gift=True),
+               False, "during a fight")
+        return problems
+
+    return _run_rolled_back(_op, "NPC gifts arrive; items in the room can be picked up")
+
+
+def check_theft():
+    """d20 + theft skill + dexterity above 15: over 14 steals, 7 or less (or a
+    natural 1) is discovered and opens combat, anything else does nothing."""
+    problems = []
+
+    def attempt(label, roll, outcome, bonus=(0, 0), skill=0, dexterity=10):
+        def _op(conn):
+            _sql(conn, "UPDATE characters SET skills = %s, dexterity = %s WHERE name = 'Thorin'",
+                 (json.dumps({"theft": skill}), dexterity))
+            found = []
+            res = _steal("Gold Pieces", "Knight", 30, roll=roll)
+            rolls = res.get("rolls", {})
+            got = (res.get("success"), res.get("theft"),
+                   (rolls.get("skill_bonus"), rolls.get("dexterity_bonus")),
+                   _quantity("Thorin", "Gold Pieces", conn), _quantity("Knight", "Gold Pieces", conn))
+            gold = (40, 70) if outcome == "stolen" else (10, 100)
+            if got != (True, outcome, bonus, *gold):
+                found.append(f"{label}: {got}, expected {(True, outcome, bonus, *gold)}: {res}")
+            fight = mechanics._active_fight(conn)
+            if (fight or {}).get("turn") != ("Knight" if outcome == "discovered" else None):
+                found.append(f"{label}: fight is {fight}")
+            if outcome == "discovered":
+                if not any("caught Thorin" in n for n in _character_notes("Knight", conn)):
+                    found.append("the Knight does not remember the theft")
+                again = _steal("Gold Pieces", "Knight")
+                if again.get("success") or "during a fight" not in again.get("error", ""):
+                    found.append(f"stealing during the fight: {again}")
+                with mock.patch("mechanics._roll_die", lambda sides: sides):
+                    blow = game_tools.combat(action="attack", weapon="Sword")
+                if not blow.get("hit") or blow.get("target") != "Thorin" or (
+                        blow.get("turn") != "Thorin"):
+                    found.append(f"the Knight's first blow: {blow}")
+            raise _RollbackOuter(found)
+        found = _rollback_outer(_op)
+        problems.extend([f"{label}: no result"] if found is None else found)
+
+    attempt("untrained 15", 15, "stolen")
+    attempt("untrained 14", 14, "failed")
+    attempt("untrained 8", 8, "failed")
+    attempt("untrained 7", 7, "discovered")
+    attempt("skill 5, 10", 10, "stolen", (5, 0), skill=5)
+    attempt("dexterity 15 is no bonus", 14, "failed", dexterity=15)
+    attempt("dexterity 16", 14, "stolen", (0, 1), dexterity=16)
+    attempt("both", 6, "stolen", (6, 3), skill=6, dexterity=18)
+    attempt("natural 1", 1, "discovered", (10, 5), skill=10, dexterity=20)
+
+    # Attempts that make no sense are refused before any dice are rolled.
+    def _refusals(conn):
+        found = []
+        _sql(conn, "UPDATE characters SET hp_current = 0 WHERE name = 'Barmaid'")
+        no_dice = mock.Mock(side_effect=AssertionError("dice were rolled"))
+        with mock.patch("mechanics._roll_die", no_dice):
+            for args, expected in (
+                (("Glass of Beer", "Barmaid", "Thorin"), "loot them instead"),
+                (("Dagger", "Knight", "Thorin"), "does not have"),
+                (("Gold Pieces", "Knight", "Thorin", None, 101), "has only 100"),
+                (("Sword", "Knight", "Thorin", 5), "no price"),
+                (("Sword", "Knight", "here"), "Only a character"),
+                (("Sword", "Knight", "Barmaid"), "cannot steal"),
+                (("Signet Ring", "Nobleman", "Thorin"), "not in the same place"),
+            ):
+                res = game_tools.transfer_item(*args, steal=True)
+                if res.get("success") or expected not in res.get("error", ""):
+                    found.append(f"{args}: expected {expected!r}, got {res}")
+            if game_tools.transfer_item("Sword", "Knight", "Thorin", steal="yes").get("success"):
+                found.append("steal='yes' accepted")
+        raise _RollbackOuter(found)
+
+    found = _rollback_outer(_refusals)
+    problems.extend(["refusals: no result"] if found is None else found)
+    return not problems, "; ".join(problems) or "stolen, failed and discovered; skill and dexterity help"
+
+
+def check_thieves_guild():
+    """The Master Thief teaches theft (the Coach does not) and wants a ring."""
+    def _op(conn):
+        problems = []
+
+        def expect(label, actual, expected):
+            if actual != expected:
+                problems.append(f"{label}: got {actual!r}, expected {expected!r}")
+
+        train = game_tools.update_skills
+        _sql(conn, "UPDATE inventory_contents SET quantity = 50 WHERE instance_id = 1")
+        _go("Town Square", "Barracks")
+        if "nobody here who can train" not in train("Thorin", "theft", 1).get("error", ""):
+            problems.append("the Coach taught theft")
+        scene = _go("Town Square", "alley")["scene"]
+        thief = next(c for c in scene["characters"] if c["name"] == "Master Thief")
+        expect("mission offered", thief.get("offers_missions"), ["Light Fingers"])
+        expect("dexterity", thief["dexterity"], 18)
+        if "nobody here who can train" not in train("Thorin", "Dagger", 1).get("error", ""):
+            problems.append("the Master Thief taught the Dagger")
+        res = train("Thorin", "stealing", 2)
+        expect("trained", (res.get("success"), _character("Thorin", conn)["skills"],
+                           _quantity("Thorin", "Gold Pieces", conn),
+                           _quantity("Master Thief", "Gold Pieces", conn)),
+               (True, {"theft": 2}, 30, 50))
+        expect("beyond the maximum", train("Thorin", "theft", 9).get("success"), False)
+
+        game_tools.mission("learn", "Light Fingers")
+        game_tools.mission("accept", "Light Fingers")
+        _go("Town Square", "The Inn")
+        expect("failed theft", _updates(_steal("Signet Ring", "Nobleman", roll=9)), [])
+        expect("stolen", _steal("Signet Ring", "Nobleman", roll=13).get("theft"), "stolen")
+        _go("Town Square", "Thieves' Guild")
+        res = game_tools.transfer_item("Signet Ring", "Thorin", "Master Thief")
+        expect("mission", _updates(res), [("Light Fingers", "completed")])
+        expect("reward", (_character("Thorin", conn)["xp"],
+                          _quantity("Thorin", "Gold Pieces", conn)), (50, 60))
+        return problems
+
+    return _run_rolled_back(_op, "theft is trained by the Master Thief; his mission can be won")
+
+
+def check_healing_powder():
+    """Heals up to 3 HP, oneself or a living character in the same place."""
+    def _op(conn):
+        problems = []
+
+        def hp(name, value=None):
+            if value is not None:
+                _sql(conn, "UPDATE characters SET hp_current = %s WHERE name = %s", (value, name))
+            return _character(name, conn)["hp_current"]
+
+        def expect(label, actual, expected):
+            if actual != expected:
+                problems.append(f"{label}: got {actual!r}, expected {expected!r}")
+
+        left = lambda: _quantity("Thorin", "Healing Powder", conn)
+        use = lambda target: game_tools.use_object("Thorin", "Healing Powder", target)
+        _go("Town Square", "The Store")
+        expect("buying", game_tools.transfer_item(
+            "Healing Powder", "Shopkeeper", "Thorin", 3, 3).get("success"), True)
+        hp("Thorin", 10), hp("Shopkeeper", 14), hp("Knight", 10)
+        expect("on self", (use("self").get("healed"), hp("Thorin"), left()), (3, 13, 2))
+        res = use("Bertram")
+        expect("on another, up to the maximum",
+               (res.get("healed"), res.get("target"), hp("Shopkeeper"), hp("Thorin"), left()),
+               (1, "Shopkeeper", 15, 13, 1))
+        expect("on someone elsewhere", use("Knight").get("success"), False)
+        hp("Shopkeeper", 0)
+        expect("on the defeated", (use("Shopkeeper").get("success"), hp("Shopkeeper")), (False, 0))
+        expect("potion on another", game_tools.use_object(
+            "Thorin", "Healing potion", "Shopkeeper").get("success"), False)
+        expect("refusals use nothing", left(), 1)
+        return problems
+
+    return _run_rolled_back(_op, "heals oneself or another by up to 3 HP and is used up")
 
 
 @mock.patch("mechanics._roll_die", lambda sides: sides)  # every attack hits
@@ -2008,6 +2371,11 @@ def main():
     check("purchase payment deduction", check_purchase_payment)
     check("drop to room", check_drop_to_room)
     check("looting", check_looting)
+    check("only the defeated can be looted", check_no_looting_the_living)
+    check("gifts and picking up items", check_gifts_and_pickup)
+    check("theft", check_theft)
+    check("theft training and mission", check_thieves_guild)
+    check("healing powder", check_healing_powder)
     check("combat mode flow", check_combat_flow)
     check("attack hit & damage rolls", check_attack_rolls)
     check("combat uses use_object rules", check_combat_inventory)
@@ -2027,6 +2395,8 @@ def main():
     check("learning and accepting missions", check_mission_flow)
     check("mission success", check_mission_success)
     check("mission failure", check_mission_failure)
+    check("succession of defeated townspeople", check_succession)
+    check("succession data", check_succession_data)
     check("live/test structure parity", check_structure_parity)
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
